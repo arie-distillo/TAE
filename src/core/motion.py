@@ -495,7 +495,11 @@ class MotionTrack:
     miss_count:  int  = 0
     confirmed:   bool = False
     suppressed:  bool = False  # True = classified as world-fixed → hidden from output
-    wf_status:      str   = "pending"  # "pending" | "clear" | "world_fixed"
+    wf_status:      str   = "pending"  # "pending" | "clear" | "world_fixed" | "unverifiable" | "unlocatable"
+    wf_chi2:        float = -1.0       # reduced chi-square of the fixed-point fit (fixed_point method)
+    wf_locked:      bool  = False      # "clear" with strong evidence: not re-tested (asymmetric rule)
+    obs:            list  = field(default_factory=list)  # core.motion_geo.Observation per located hit
+    off_ground:     int   = 0          # hits whose ray does not reach the ground (above the horizon)
     cam_baseline_m: float = 0.0        # camera travel span at last WF eval (diagnostic)
     last_wf_test_n: int   = -1         # geo_history length at the last WF evaluation
     is_isolated: bool = True   # True = no other confirmed track within isolation radius

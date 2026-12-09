@@ -175,6 +175,19 @@ class Settings(BaseSettings):
     TELEMETRY_TIME_OFFSET_MS: int = 0  # telemetry clock vs video (drongo run_video measures it)
     MOTION_ATTITUDE_REFINE: bool  = True   # refine gimbal angles from the image (core/attitude.py)
     MOTION_ATTITUDE_TAU_S:  float = 5.0    # seconds over which the refinement decays to telemetry
+    # ── World-fixed (static tall object) test: fixed point on camera rays (core/motion_geo.py) ──
+    MOTION_WF_METHOD:        str   = "fixed_point"  # "fixed_point" | "legacy" (old variance scan)
+    MOTION_TERRAIN:          str   = "urban"  # urban | open_flat | open_mountain: allowed heights of fixed points
+    MOTION_TERRAIN_RELIEF_M: float = 300.0    # open_mountain: terrain within +- this of the takeoff point
+    MOTION_WF_H_MIN_M: float | None = None    # override the terrain profile's height range
+    MOTION_WF_H_MAX_M: float | None = None
+    MOTION_WF_CLEARANCE_M:   float = 10.0     # fixed points must be this far below the camera
+    MOTION_WF_P:             float = 0.99     # chi-square quantile a fixed point stays below
+    MOTION_MIN_TARGET_SPEED_MS: float = 1.0   # "static" needs a span a mover this fast would show in
+    MOTION_CENTROID_SIGMA_PX: float = 2.0     # blob-centre jitter, full-resolution px (to be calibrated)
+    MOTION_POSE_JITTER_DEG:  float = 0.01     # angle error after image refinement (0.2 px at 4K)
+    MOTION_POSE_JITTER_POS_M: float = 0.1     # frame-to-frame GPS position error
+    MOTION_SHOW_UNVERIFIED:  bool  = False    # map tracks that could not be tested (no telemetry)
     MOTION_MIN_BLOB_AREA_PX: float = 10.0  # smallest blob (px at half-resolution 4K) taken as a detection;
     #                                        below it MOG2 output is mostly pixel noise. 10 px matches the
     #                                        effective floor of the pre-drongo code on 4K footage.

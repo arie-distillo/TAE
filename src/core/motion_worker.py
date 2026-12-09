@@ -22,6 +22,8 @@ import numpy as np
 from drongo import FrameGeometry, apply_h, relative_homography
 
 from core.attitude import AttitudeRefiner
+from core import motion_geo
+from drongo import PoseSigma
 
 from core.motion import (
     MOG2_HISTORY, MOG2_VAR_THRESHOLD, MORPH_KSIZE,
@@ -249,16 +251,22 @@ class MotionProcessor:
             self._tracker.update([], frame_idx)
 
         # ── Geo observations: ground point (h = 0) and camera, both from drongo ──
+        fixed_point = getattr(cfg, "WF_METHOD", "fixed_point") == "fixed_point"
         if geom is not None and tracks:
             C = geom.camera_enu_m
             cam_lat, cam_lon = geom.frame.to_wgs84([C[:2]])[0]
+            pose_sigma = PoseSigma(pos_m=getattr(cfg, "POSE_JITTER_POS_M", 0.1),
+                                   yaw_deg=getattr(cfg, "POSE_JITTER_DEG", 0.01),
+                                   pitch_deg=getattr(cfg, "POSE_JITTER_DEG", 0.01),
+                                   roll_deg=getattr(cfg, "POSE_JITTER_DEG", 0.01))
             for track in tracks:
-                if len(track.geo_history) >= track.hit_count:
+                if len(track.geo_history) + track.off_ground >= track.hit_count:
                     continue                                   # one observation per hit
                 uv = np.array([[track.cx * det_to_full, track.cy * det_to_full]])
                 lat_g, lon_g = geom.pixel_to_lat_lon(uv)[0]
                 if not (math.isfinite(lat_g) and math.isfinite(lon_g)):
                     self._obs_off_ground += 1                  # at or above the horizon
+                    track.off_ground += 1
                     continue
                 if max_range_m > 0 and float(geom.ground_range_m(uv)[0]) > max_range_m:
                     if not track.suppressed:
@@ -268,12 +276,33 @@ class MotionProcessor:
                     continue
                 track.geo_history.append((float(lat_g), float(lon_g)))
                 track.camera_history.append((float(cam_lat), float(cam_lon), float(C[2])))
+                if fixed_point:
+                    o = motion_geo.observe(geom, uv[0], getattr(cfg, "CENTROID_SIGMA_PX", 2.0), pose_sigma)
+                    if o is not None:
+                        track.obs.append(o)
 
         # ── World-fixed test ────────────────────────────────────────────────
         _wf_thr = cfg.WF_THRESHOLD_M
         # world_fixed becomes permanent after WF_MAX_EVALS evaluations (8, 23, 38 obs by default)
         sticky_n = WF_MIN_SAMPLES + (WF_MAX_EVALS - 1) * WF_RETEST_EVERY
-        for track in tracks:
+        if fixed_point:
+            # chi-square fixed-point test on camera rays (core/motion_geo.py)
+            for track in tracks:
+                if not pose_is_measured or geom is None:
+                    if track.confirmed and track.wf_status == "pending":
+                        track.wf_status = "unverifiable"       # camera motion unknown
+                    continue
+                if track.confirmed and track.wf_status == "pending" and track.off_ground > max(len(track.obs), 8):
+                    track.wf_status = "unlocatable"            # looks above the horizon
+                    continue
+                n_obs = len(track.obs)
+                if n_obs < WF_MIN_SAMPLES or track.last_wf_test_n == n_obs:
+                    continue
+                if not (n_obs == WF_MIN_SAMPLES or (n_obs - WF_MIN_SAMPLES) % WF_RETEST_EVERY == 0):
+                    continue
+                track.last_wf_test_n = n_obs
+                motion_geo.classify(track, cfg)
+        for track in ([] if fixed_point else tracks):        # legacy: world_fixed_variance_test
             if not pose_is_measured or geom is None:
                 if track.confirmed and track.wf_status == "pending":
                     track.wf_status = "unverifiable"           # camera motion unknown

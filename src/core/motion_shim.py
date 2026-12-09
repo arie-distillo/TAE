@@ -78,6 +78,17 @@ def _cfg_from_settings() -> types.SimpleNamespace:
     cfg.PERSIST_SPEED_STEP = getattr(s, "MOTION_PERSIST_SPEED_STEP",   5.0)
     cfg.ATTITUDE_REFINE    = getattr(s, "MOTION_ATTITUDE_REFINE",      True)
     cfg.MIN_BLOB_AREA_PX   = getattr(s, "MOTION_MIN_BLOB_AREA_PX",    10.0)
+    cfg.WF_METHOD          = getattr(s, "MOTION_WF_METHOD",   "fixed_point")
+    cfg.TERRAIN            = getattr(s, "MOTION_TERRAIN",           "urban")
+    cfg.TERRAIN_RELIEF_M   = getattr(s, "MOTION_TERRAIN_RELIEF_M",   300.0)
+    cfg.WF_H_MIN_M         = getattr(s, "MOTION_WF_H_MIN_M",          None)
+    cfg.WF_H_MAX_M         = getattr(s, "MOTION_WF_H_MAX_M",          None)
+    cfg.WF_CLEARANCE_M     = getattr(s, "MOTION_WF_CLEARANCE_M",      10.0)
+    cfg.WF_P               = getattr(s, "MOTION_WF_P",                0.99)
+    cfg.MIN_TARGET_SPEED_MS = getattr(s, "MOTION_MIN_TARGET_SPEED_MS", 1.0)
+    cfg.CENTROID_SIGMA_PX  = getattr(s, "MOTION_CENTROID_SIGMA_PX",    2.0)
+    cfg.POSE_JITTER_DEG    = getattr(s, "MOTION_POSE_JITTER_DEG",     0.01)
+    cfg.POSE_JITTER_POS_M  = getattr(s, "MOTION_POSE_JITTER_POS_M",    0.1)
     cfg.ATTITUDE_TAU_S     = getattr(s, "MOTION_ATTITUDE_TAU_S",       5.0)
     return cfg
 
@@ -109,6 +120,8 @@ def _track_to_dict(t) -> dict:
     # conf≥0.60 → #ffaa00 amber  (probable mover)
     # conf<0.60 → #ff6600 orange (borderline / FP — needs VLM to confirm)
     conf = t.confidence
+    if t.wf_status == "unverifiable":
+        map_color = "#7a7aff"           # shown only with MOTION_SHOW_UNVERIFIED: no telemetry to test it
     if conf >= 0.85:
         map_color = "#00cc44"
     elif conf >= 0.60:
@@ -124,6 +137,8 @@ def _track_to_dict(t) -> dict:
             "wf_status":     t.wf_status,
             "confidence":    round(t.confidence, 3),
             "wf_variance_m": round(t.wf_variance_m, 4) if t.wf_variance_m >= 0 else None,
+            "wf_chi2":       round(t.wf_chi2, 2) if t.wf_chi2 >= 0 else None,
+            "wf_best_h_m":   round(t.wf_best_h_m, 1) if t.wf_best_h_m > -1e6 else None,
             "map_color":     map_color,
             "trajectory":    trajectory,
         }
@@ -313,7 +328,9 @@ class MotionDetectionWorker:
 
                 # ── Update _state ─────────────────────────────────────────────
                 all_tracks = [t for t in self._processor.all_tracks_ever()
-                              if t.confirmed and t.wf_status == "clear"]
+                              if t.confirmed and (t.wf_status == "clear" or (
+                                  t.wf_status == "unverifiable"
+                                  and getattr(settings, "MOTION_SHOW_UNVERIFIED", False)))]
                 _state["motion_tracks"] = {
                     t.track_id: _track_to_dict(t) for t in all_tracks
                 }

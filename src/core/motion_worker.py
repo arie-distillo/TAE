@@ -18,7 +18,7 @@ import numpy as np
 from core.motion import (
     FALLBACK_ALT_M, FALLBACK_GIMBAL_PITCH,
     MOG2_HISTORY, MOG2_VAR_THRESHOLD, MORPH_KSIZE,
-    WF_MIN_FRAMES, WF_RETEST_EVERY,
+    WF_MIN_SAMPLES, WF_RETEST_EVERY, WF_MAX_EVALS,
     MAX_EXTRA_PERSIST, MATCH_DIST_M,
     VLM_SNAPSHOT_INTERVAL, VLM_SNAP_LONG_EDGE,MATCH_DIST_PX_FALLBACK,
     compute_gsd, sky_boundary_row,
@@ -250,35 +250,42 @@ class MotionProcessor:
                 if len(track.camera_history) < track.hit_count:
                     track.camera_history.append((lat_c_refined, lon_c_refined, alt_m))
 
-        # In the WF retest loop — restore the sticky gate (identical to baseline):
         _wf_thr = cfg.WF_THRESHOLD_M
+        # world_fixed becomes permanent after WF_MAX_EVALS evaluations (8, 23, 38 obs by default)
+        sticky_n = WF_MIN_SAMPLES + (WF_MAX_EVALS - 1) * WF_RETEST_EVERY
         for track in tracks:
+
+            if track.wf_status == "world_fixed" and track.last_wf_test_n >= sticky_n:
+                continue   # sticky only after WF_MAX_EVALS evaluations
             n_obs = len(track.geo_history)
-            if n_obs < WF_MIN_FRAMES:
+            if n_obs < WF_MIN_SAMPLES:
                 continue
-            if not (n_obs == WF_MIN_FRAMES or
-                    (n_obs - WF_MIN_FRAMES) % WF_RETEST_EVERY == 0):
-                continue
-            # ── once classified world-fixed, never re-evaluate ───────────
-            if track.suppressed and track.suppressed_by == "world_fixed":
+            if not (n_obs == WF_MIN_SAMPLES or
+                    (n_obs - WF_MIN_SAMPLES) % WF_RETEST_EVERY == 0):
                 continue
 
             min_var, best_h = world_fixed_variance_test(track)
             track.wf_variance_m = min_var
             track.wf_best_h_m   = best_h
+            track.last_wf_test_n = n_obs
 
             if min_var < _wf_thr:
                 was = track.suppressed
                 track.suppressed    = True
                 track.suppressed_by = "world_fixed"
+                track.wf_status     = "world_fixed"
                 if not was:
-                    logger.debug("  ○ T%d world-fixed var=%.3fm h=%.0fm",
-                                track.track_id, min_var, best_h)
+                    logger.debug("  ○ T%d world-fixed var=%.3fm h=%.0fm baseline=%.2fm",
+                                track.track_id, min_var, best_h, track.cam_baseline_m)
             else:
+                track.wf_status = "clear"
+                if track.suppressed_by == "world_fixed":   # re-evaluation reversed the verdict
+                    track.suppressed    = False
+                    track.suppressed_by = ""
                 _wf_update_confidence(track, min_var, _wf_thr)
 
         if isolation_radius_px > 0:
-            active_conf = [t for t in tracks if t.confirmed and not t.suppressed]
+            active_conf = [t for t in tracks if t.confirmed and t.wf_status == "clear"]
             for t in active_conf:
                 t.is_isolated = not any(
                     other.track_id != t.track_id and

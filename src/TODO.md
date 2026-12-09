@@ -13,6 +13,7 @@
   - [v] mission CRUD in UI
   - [v] databases / directories per mission
 - [v] The Intent model extands a user query to addional terms. As a result, G-Dino may detect same object on different frames once as a `car` and once as a `SUV` which hurts tracking
+- [] Optimizing novelty tile processing with pixel-wise comparison (Clause chat)
 
 ### Refactoring
 - [-] Split into two services - on-edge server and cloud server
@@ -54,13 +55,16 @@
 - [v] video panel vs. chat panel vs. image panel - inconsistency
 - [x] have panels resizeable (and movable?). By default a large video panel takes a central place
 - [x] Today clicking on Feed button on navbar opens an input panel (within Video panel) with Upload file and Stream url option and "Start stream" button. Please reorganize this as following: (1) the feed input panel should become a part of mission configuration, but without  (2) On the navbar instead of "Feed" should be a "Start/Stop stream" button. It should say Start when video is not streaming, and should say "Stop" when video is streaming 
-- [] Sometimes (I noticed this after mission finishes) a Missions dropdown looks corrupted(attached)
-- [] Today map is updated when there are detections. Before any detections found, on when Object detection disabled the map is not being updated at all. Please ensure periodic map updates. BTW it would be good to have a more smooth visual effect of map update
-- [] Monitor panel should be visible as default 
-- [] Video panel showing Stop button alonngside with Stop button on the navbar. It's a residies of a past behaviour and should be removed
-- [] Rename Video panel as Analysis. Restore timiline and detected objects highlogh on this panel (this worked in the past)
-- [] Some panels are being erratically resized and/or repositionned afetr certain actions. Please fix
-- [] Motion tracks on the map - (1) make tooltip more meaningful - add confidence, remove non-important data; (2) s introduce config parameter of confidence threshold (default = 70%) to show a motion track on the map
+- [] Sometimes (I noticed this after mission finishes) a Missions dropdown looks corrupted (attached)
+- [check_detections] Today map is updated when there are detections. Before any detections found, on when Object detection disabled the map is not being updated at all. Please ensure periodic map updates. BTW it would be good to have a more smooth visual effect of map update
+- [] When Motion detection option is on on mission configuration - Monitor panel should be visible as default. 
+- [] Video panel mistakenly shows "Stop"  button alongside with "Stop" button on the navbar -it's a residue of old behaviour and should be removed
+- [] Rename Video panel as Analysis. Video / Analysis panel should be visible as default only when Object or Anomaly detection options are on on mission configuration.
+- [] Restore timiline and detected objects highlogh on this panel (this worked in the past)
+- [] Some panels are being erratically resized and/or repositionned after certain actions
+- [] Motion tracks on the map - make tooltip more meaningful. Show confidence, remove non-important data
+- [] Motion tracks on the map - show only tracks with confidence above threshold (default = 70%) 
+- [] Refactor Create Mission drawer
 
 ### Deployment
 - [] Runpod
@@ -78,6 +82,7 @@
 - [v] replace all `yolo_` with `object_`
 - [] migrate the map renderer to read from detections.json (as you suggested) so we can reitire tracks.json
 - [] two different usages of term   `segment` - (1) image segmentation with SAM2, and (2) video segmentations. Confusing
+- [] clean up capabilities per intent - Claude chat "Feature toggles"
 
 
 

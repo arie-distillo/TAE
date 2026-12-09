@@ -126,7 +126,7 @@ class Settings(BaseSettings):
     MOTION_ISOLATION_RADIUS_M: float = 0.0
     MOTION_MAX_RANGE_M:        float = 0.0
     MOTION_PERSIST_FRAMES:    int   = 16      # consecutive hits to confirm a track.
-    #                                           Must be ≥ WF_MIN_FRAMES (8) for the
+    #                                           Must be ≥ WF_MIN_SAMPLES (8) for the
     #                                           WF pre-filter to fire at confirmation.
     #                                           3 (old default) let parallax artefacts
     #                                           confirm before the WF test could run.
@@ -142,7 +142,7 @@ class Settings(BaseSettings):
     #                                        Tracks below this are tracked and saved
     #                                        to JSON but not drawn on the overlay.
     MOTION_VLM_ENABLED:            bool  = False  # VLM semantic filter on/off
-    MOTION_MIN_TRAJ_PTS:           int   = 8      # skip tracks shorter than this — matches WF_MIN_FRAMES
+    MOTION_MIN_TRAJ_PTS:           int   = 8      # skip tracks shorter than this — matches WF_MIN_SAMPLES
 
     # ── Persistent storage root ───────────────────────────────────────────────
     DATA_DIR: str = _DEFAULT_DATA_DIR

@@ -80,7 +80,9 @@ KLT_MAX_LEVEL         = 4
 RANSAC_THRESH_PX      = 3.0
 MIN_INLIERS           = 8
 
-DEFAULT_PERSIST       = 16        # ≥ WF_MIN_FRAMES so pre-filter fires at confirmation
+DEFAULT_PERSIST       = 16      # MOG2 hit-count for confirmation. WF classification
+                                # (wf_status) resolves separately; confirmed tracks stay
+                                # hidden until wf_status resolves
 ORPHAN_FRAMES         = 6
 MATCH_DIST_M          = 6.0
 MATCH_DIST_PX_FALLBACK = 50
@@ -90,11 +92,13 @@ PERSIST_SPEED_STEP       = 5.0
 MAX_EXTRA_PERSIST        = 10
 DEFAULT_MIN_DISPLACEMENT = 0.0
 
-WF_MIN_FRAMES    = 8
+WF_MIN_SAMPLES   = 8      # min observations for a stable height-scan fit
 WF_RETEST_EVERY  = 15
 WF_N_SCAN        = 60
 WF_THRESHOLD_M   = 0.5            # calibrated: static crane ~0.2–0.4 m, bird ~0.7–1.7 m
 WF_RECOVERY_FACTOR = 2.0          # hysteresis: only un-suppress at factor × threshold
+WF_WINDOW_CAP = 30    # max observations used in WF scan (~1s at 30fps, ~3s at 10fps)
+WF_MAX_EVALS  = 3     # WF evaluations before a world_fixed verdict becomes permanent
 
 VLM_MODEL              = "qwen/qwen-2.5-vl-72b-instruct"
 VLM_SNAPSHOT_INTERVAL  = 90
@@ -399,9 +403,9 @@ def geo_to_pixel(
 def world_fixed_variance_test(track, n_scan: int = WF_N_SCAN) -> tuple[float, float]:
     """NumPy-vectorised world-fixed variance test. ~30× faster than pure Python."""
     n_geo = len(track.geo_history);  n_cam = len(track.camera_history)
-    if n_geo < WF_MIN_FRAMES or n_cam < WF_MIN_FRAMES:
+    if n_geo < WF_MIN_SAMPLES or n_cam < WF_MIN_SAMPLES:
         return float("inf"), 0.0
-    n = min(n_geo, n_cam)
+    n = min(n_geo, n_cam, WF_WINDOW_CAP)
     geos = track.geo_history[-n:];  cams = track.camera_history[-n:]
     lat_ref, lon_ref, _ = cams[0]
     m_lat = 111320.0;  m_lon = 111320.0 * math.cos(math.radians(lat_ref))
@@ -411,6 +415,8 @@ def world_fixed_variance_test(track, n_scan: int = WF_N_SCAN) -> tuple[float, fl
     gnd_N = np.array([(la-lat_ref)*m_lat for la,_    in geos])
     alts  = np.array([alt_c              for _,_,alt_c in cams])
     alt_max = float(alts.max())
+    # store baseline for diagnostics — not used as a gate
+    track.cam_baseline_m = math.sqrt(float(np.var(cam_E) + np.var(cam_N))) * math.sqrt(12)
 
     def _scan(h_arr):
         valid = (alts[None,:] > h_arr[:,None]) & (alts[None,:] > 0)
@@ -772,6 +778,9 @@ class MotionTrack:
     miss_count:  int  = 0
     confirmed:   bool = False
     suppressed:  bool = False  # True = classified as world-fixed → hidden from output
+    wf_status:      str   = "pending"  # "pending" | "clear" | "world_fixed"
+    cam_baseline_m: float = 0.0        # camera travel span at last WF eval (diagnostic)
+    last_wf_test_n: int   = -1         # geo_history length at the last WF evaluation
     is_isolated: bool = True   # True = no other confirmed track within isolation radius
     history:     list = field(default_factory=list)    # (cx, cy) per hit
     geo_history: list = field(default_factory=list)    # (lat_g, lon_g) per hit — ground projection

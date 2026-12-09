@@ -10,6 +10,7 @@ tools/*mp4
 tools/*jpg
 output/
 backlog/
+input/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

@@ -84,10 +84,23 @@ def _track_to_dict(t) -> dict:
     # Full trajectory — all geo_history points, not just last 50.
     # The bird's flight path spans 200+ frames; truncating to 50 shows only
     # its final hover cluster and makes it invisible on the map.
-    trajectory = [
-        {"lat": lat, "lon": lon}
-        for lat, lon in t.geo_history
-    ]
+    # height-corrected using wf_best_h_m:
+    h_best = t.wf_best_h_m
+    n = len(t.geo_history)
+    cams = t.camera_history[-n:] if len(t.camera_history) >= n else None
+
+    if h_best >= 0 and cams and len(cams) == n:
+        trajectory = []
+        for (glat, glon), (clat, clon, calt) in zip(t.geo_history, cams):
+            if calt > 0:
+                frac = (calt - h_best) / calt   # = (alt-h)/alt
+                wlat = clat + (glat - clat) * frac
+                wlon = clon + (glon - clon) * frac
+            else:
+                wlat, wlon = glat, glon
+            trajectory.append({"lat": wlat, "lon": wlon})
+    else:
+        trajectory = [{"lat": lat, "lon": lon} for lat, lon in t.geo_history]
 
     # Confidence-based map color (mirrors old variance_to_color behaviour).
     # conf=1.00 → #00cc44 green  (genuine mover — bird)
@@ -102,15 +115,16 @@ def _track_to_dict(t) -> dict:
         map_color = "#ff6600"
 
     return {
-        "track_id":      t.track_id,
-        "hit_count":     t.hit_count,
-        "suppressed":    t.suppressed,
-        "suppressed_by": t.suppressed_by,
-        "confidence":    round(t.confidence, 3),
-        "wf_variance_m": round(t.wf_variance_m, 4) if t.wf_variance_m >= 0 else None,
-        "map_color":     map_color,
-        "trajectory":    trajectory,
-    }
+            "track_id":      t.track_id,
+            "hit_count":     t.hit_count,
+            "suppressed":    t.suppressed,
+            "suppressed_by": t.suppressed_by,
+            "wf_status":     t.wf_status,
+            "confidence":    round(t.confidence, 3),
+            "wf_variance_m": round(t.wf_variance_m, 4) if t.wf_variance_m >= 0 else None,
+            "map_color":     map_color,
+            "trajectory":    trajectory,
+        }
 
 class MotionDetectionWorker:
     """
@@ -154,6 +168,7 @@ class MotionDetectionWorker:
         self._get_srt_frames = get_srt_frames
         self._frames_processed = 0
         self._segment_base_ms  = 0
+        self._logged_state: dict = {}   # track_id -> (confirmed, wf_status) last logged
 
         cfg = _cfg_from_settings()
         self._det_scale = cfg.PROCESS_SCALE   # detect == annotate scale in streaming
@@ -276,8 +291,22 @@ class MotionDetectionWorker:
                     mode           = self._mode,
                 )
 
+                for t in self._processor.all_tracks_ever():
+                    state = (t.confirmed, t.wf_status)
+                    if self._logged_state.get(t.track_id) != state:   # log changes only
+                        self._logged_state[t.track_id] = state
+                        logger.info(
+                            "TRACK_STATE | T%d | confirmed=%s | wf_status=%s | "
+                            "wf_var=%.3f | cam_baseline=%.3f | hit=%d | n_obs=%d",
+                            t.track_id, t.confirmed, t.wf_status,
+                            t.wf_variance_m if t.wf_variance_m >= 0 else -1,
+                            t.cam_baseline_m, t.hit_count,
+                            len(t.geo_history),
+                        )
+
                 # ── Update _state ─────────────────────────────────────────────
-                all_tracks = [t for t in self._processor.all_tracks_ever() if not t.suppressed]
+                all_tracks = [t for t in self._processor.all_tracks_ever()
+                              if t.confirmed and t.wf_status == "clear"]
                 _state["motion_tracks"] = {
                     t.track_id: _track_to_dict(t) for t in all_tracks
                 }

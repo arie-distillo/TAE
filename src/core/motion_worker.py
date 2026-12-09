@@ -21,6 +21,8 @@ import cv2
 import numpy as np
 from drongo import FrameGeometry, apply_h, relative_homography
 
+from core.attitude import AttitudeRefiner
+
 from core.motion import (
     MOG2_HISTORY, MOG2_VAR_THRESHOLD, MORPH_KSIZE,
     WF_MIN_SAMPLES, WF_RETEST_EVERY, WF_MAX_EVALS,
@@ -37,7 +39,6 @@ from core.motion import (
 
 logger = logging.getLogger(__name__)
 
-MIN_BLOB_AREA_PX = 4.0        # below this a blob is pixel noise whatever the GSD
 
 
 def scaled_geometry(geom: FrameGeometry, w: int, h: int) -> FrameGeometry:
@@ -65,6 +66,10 @@ class MotionProcessor:
         self._mog2:      Optional[cv2.BackgroundSubtractorMOG2] = None
         self._prev_gray: Optional[np.ndarray] = None
         self._prev_geom_det: Optional[FrameGeometry] = None
+        self.last_geom: Optional[FrameGeometry] = None
+        # gimbal angles refined from the image (DJI stores them in 0.1 deg steps)
+        self._attitude = (AttitudeRefiner(tau_s=getattr(cfg, "ATTITUDE_TAU_S", 5.0))
+                          if getattr(cfg, "ATTITUDE_REFINE", True) else None)
 
         self._warp_failures = 0
         self._warp_from_telemetry = 0
@@ -86,6 +91,8 @@ class MotionProcessor:
         self._mog2      = None
         self._prev_gray = None
         self._prev_geom_det = None
+        if self._attitude is not None:
+            self._attitude.reset()
 
     def process_frame(
         self,
@@ -151,6 +158,15 @@ class MotionProcessor:
 
         if self._prev_gray is not None:
             H, n_inliers = estimate_homography(self._prev_gray, gray, sky_row=min(sky_row, det_h - 1))
+        if geom_det is not None:
+            if self._attitude is not None and pose_is_measured:
+                H_raw = (relative_homography(self._prev_geom_det, geom_det)
+                         if self._prev_geom_det is not None else None)
+                geom_det = self._attitude.refine(geom_det, H, frame_ms)
+                geom = scaled_geometry(geom_det, full_w, full_h)
+            else:
+                H_raw = None
+        if self._prev_gray is not None:
             H_tel = None
             if geom_det is not None and self._prev_geom_det is not None:
                 H_tel = relative_homography(self._prev_geom_det, geom_det)
@@ -160,7 +176,9 @@ class MotionProcessor:
                 gy, gx = np.mgrid[sky_row:det_h:max(1, det_h // 8), 0:det_w:max(1, det_w // 8)]
                 pts = np.column_stack([gx.ravel(), gy.ravel()]).astype(float)
                 if len(pts):
-                    d = np.linalg.norm(apply_h(H, pts) - apply_h(H_tel, pts), axis=1)
+                    # raw telemetry (before refinement) vs the measured motion
+                    H_cmp = H_raw if H_raw is not None else H_tel
+                    d = np.linalg.norm(apply_h(H, pts) - apply_h(H_cmp, pts), axis=1)
                     self._h_disagreement_px.append(float(np.median(d)))
             if H is None and H_tel is not None:
                 H = H_tel                              # KLT failed: warp by telemetry, not left unwarped
@@ -193,7 +211,8 @@ class MotionProcessor:
 
         tracks: list = []
         if fg_mask is not None:
-            blobs, n_raw = detect_blobs(fg_mask, MIN_BLOB_AREA_PX, float("inf"), morph_k=morph_k)
+            min_px = float(getattr(cfg, "MIN_BLOB_AREA_PX", 10.0)) * (det_scale / 0.5) ** 2
+            blobs, n_raw = detect_blobs(fg_mask, min_px, float("inf"), morph_k=morph_k)
             blobs = self._size_gate(blobs, geom_det, gsd_m)
             self._raw_blobs += n_raw
             if isolation_radius_px > 0:
@@ -318,6 +337,7 @@ class MotionProcessor:
         )
         self._prev_gray = gray
         self._prev_geom_det = geom_det
+        self.last_geom = geom                  # full-resolution geometry used for this frame
         return annotated, tracks
 
     def _size_gate(self, blobs: list[dict], geom_det: Optional[FrameGeometry], gsd_ref: float) -> list[dict]:
@@ -371,4 +391,6 @@ class MotionProcessor:
             "range_suppressed":   self._range_suppressed,
             "isolation_filtered": self._isolation_filtered,
             "observations_off_ground": self._obs_off_ground,
+            "attitude_refined": None if self._attitude is None else self._attitude.n_refined,
+            "attitude_rejected": None if self._attitude is None else self._attitude.n_rejected,
         }

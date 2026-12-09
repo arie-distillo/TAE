@@ -71,6 +71,7 @@ def cmd_run(a) -> None:
     fps = cap.get(cv2.CAP_PROP_FPS) or 10.0
     n_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     hits: dict[int, list] = {}          # track_id -> [(frame_idx, ms, cx, cy)]
+    poses: list = []                    # per frame: the pose the worker used (after refinement)
     t0 = time.time()
     i = 0
     while True:
@@ -79,12 +80,16 @@ def cmd_run(a) -> None:
         ok, frame = cap.read()
         if not ok:
             break
+        frame_h, frame_w = frame.shape[:2]
         ms = int(i * 1000 / fps)                       # as motion_shim: frame index / fps
         geom = geo.geometry(ms, frame.shape[1], frame.shape[0]) if geo is not None else None
         before = {t.track_id: t.hit_count for t in proc._tracker._tracks}
         proc.process_frame(frame=frame, geom=geom, frame_idx=i, frame_ms=ms,
                            det_scale=det_scale, mode=mode,
                            pose_is_measured=geo is not None and geo.pose_is_measured)
+        g = proc.last_geom
+        poses.append(None if g is None else [i, ms, g.pose.gimbal_yaw_deg, g.pose.gimbal_pitch_deg,
+                                             g.pose.gimbal_roll_deg, *[float(x) for x in g.camera_enu_m]])
         for t in proc._tracker._tracks:
             if t.hit_count != before.get(t.track_id, 0):
                 hits.setdefault(t.track_id, []).append((i, ms, round(t.cx, 2), round(t.cy, 2)))
@@ -121,6 +126,10 @@ def cmd_run(a) -> None:
     fixtures = {
         "video": video.name, "telemetry": a.telemetry,
         "wf_threshold_m": cfg.WF_THRESHOLD_M,
+        "frame_size": [int(frame_w), int(frame_h)] if i else None,
+        "local_frame_origin": None if geo is None else [geo.frame.ref_lat_deg, geo.frame.ref_lon_deg],
+        "camera": None if geo is None else {"sensor_w_mm": geo.camera.sensor_w_mm, "focal_mm": geo.camera.focal_mm},
+        "frames": poses,   # [frame_idx, ms, yaw, pitch, roll, E, N, z]
         "tracks": [{"track_id": t.track_id, "wf_status": t.wf_status,
                     "wf_variance_m": t.wf_variance_m, "wf_best_h_m": t.wf_best_h_m,
                     "hits": hits.get(t.track_id, []),

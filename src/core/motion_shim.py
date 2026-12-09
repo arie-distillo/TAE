@@ -76,6 +76,9 @@ def _cfg_from_settings() -> types.SimpleNamespace:
     cfg.VLM_ENABLED        = getattr(s, "MOTION_VLM_ENABLED",         False)
     cfg.MAX_SCENE_SPEED    = getattr(s, "MOTION_MAX_SCENE_SPEED",      15.0)
     cfg.PERSIST_SPEED_STEP = getattr(s, "MOTION_PERSIST_SPEED_STEP",   5.0)
+    cfg.ATTITUDE_REFINE    = getattr(s, "MOTION_ATTITUDE_REFINE",      True)
+    cfg.MIN_BLOB_AREA_PX   = getattr(s, "MOTION_MIN_BLOB_AREA_PX",    10.0)
+    cfg.ATTITUDE_TAU_S     = getattr(s, "MOTION_ATTITUDE_TAU_S",       5.0)
     return cfg
 
 # ── MotionTrack serialization for _state storage ─────────────────────────────

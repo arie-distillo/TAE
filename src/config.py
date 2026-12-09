@@ -167,10 +167,17 @@ class Settings(BaseSettings):
     # ── Camera model for drongo geometry (core/georef.py) ────────────────────
     # Only the ratio sensor width / focal length matters (horizontal field of
     # view); aspect ratio and pixel size follow the actual frame size.
-    CAMERA_PRESET:      str   = ""     # drongo preset, e.g. "mavic3_wide"; empty = the two values below
+    CAMERA_PRESET:      str   = "equiv_24mm"  # drongo preset; empty = the two values below. 24 mm
+    #                                    full-frame equivalent (HFOV 73.7 deg) fits the Mavic 3E wide
+    #                                    camera: measured on city1-25-40 from image vs telemetry pitch rate
     CAMERA_SENSOR_W_MM: float = 6.3
     CAMERA_FOCAL_MM:    float = 4.5
     TELEMETRY_TIME_OFFSET_MS: int = 0  # telemetry clock vs video (drongo run_video measures it)
+    MOTION_ATTITUDE_REFINE: bool  = True   # refine gimbal angles from the image (core/attitude.py)
+    MOTION_ATTITUDE_TAU_S:  float = 5.0    # seconds over which the refinement decays to telemetry
+    MOTION_MIN_BLOB_AREA_PX: float = 10.0  # smallest blob (px at half-resolution 4K) taken as a detection;
+    #                                        below it MOG2 output is mostly pixel noise. 10 px matches the
+    #                                        effective floor of the pre-drongo code on 4K footage.
 
     # ── Video ingestion ──────────────────────────────────────────────────────
     VIDEO_SAMPLE_INTERVAL_SEC: float = 2.0   # fixed interval (used when adaptive=False)

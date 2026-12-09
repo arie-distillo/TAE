@@ -25,16 +25,6 @@ import numpy as np
 
 log = logging.getLogger(__name__)
 
-# ── Optional: TAE telemetry parsers ──────────────────────────────────────────
-# When running as part of TAE (src/ on path) use the canonical parsers.
-# motion_driver.py adds the TAE src/ directory before importing this module.
-try:
-    from core.video import SRTParser, DJIProtobufParser, SRTFrame
-    _HAS_TAE = True
-except ImportError:
-    _HAS_TAE = False
-    SRTParser = DJIProtobufParser = SRTFrame = None  # type: ignore
-
 # ── Optional: OpenAI / OpenRouter (VLM) ──────────────────────────────────────
 try:
     import base64 as _b64
@@ -48,11 +38,6 @@ except ImportError:
 # Constants — override via MotionConfig or by passing values to constructors.
 # These serve as fallback defaults when no config is provided.
 # ─────────────────────────────────────────────────────────────────────────────
-
-DEFAULT_SENSOR_W_MM   = 6.3
-DEFAULT_FOCAL_MM      = 4.5
-FALLBACK_ALT_M        = 80.0
-FALLBACK_GIMBAL_PITCH = -90.0
 
 DEFAULT_MIN_OBJECT_M  = 0.2
 DEFAULT_MAX_OBJECT_M  = 50.0
@@ -97,7 +82,7 @@ WF_RETEST_EVERY  = 15
 WF_N_SCAN        = 60
 WF_THRESHOLD_M   = 0.5            # calibrated: static crane ~0.2–0.4 m, bird ~0.7–1.7 m
 WF_RECOVERY_FACTOR = 2.0          # hysteresis: only un-suppress at factor × threshold
-WF_WINDOW_CAP = 30    # max observations used in WF scan (~1s at 30fps, ~3s at 10fps)
+WF_WINDOW_CAP = None  # max observations in the WF scan; None = the track's whole history
 WF_MAX_EVALS  = 3     # WF evaluations before a world_fixed verdict becomes permanent
 
 VLM_MODEL              = "qwen/qwen-2.5-vl-72b-instruct"
@@ -127,277 +112,9 @@ def confidence_color(conf: float) -> tuple:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# GSD and sky-row helpers
+# Geometry: every pixel <-> ground question goes to a drongo FrameGeometry
+# (core.georef.GeoContext). No camera maths in this module.
 # ─────────────────────────────────────────────────────────────────────────────
-
-def compute_gsd(
-    alt_m: float,
-    sensor_w_mm: float,
-    focal_mm: float,
-    frame_w_px: int,
-) -> float:
-    """
-    Ground sampling distance in metres per pixel at processing resolution.
-
-    Derivation: footprint_w = alt × sensor_w / focal  (pinhole model)
-                GSD          = footprint_w / frame_w
-    """
-    if focal_mm <= 0 or frame_w_px <= 0:
-        return 0.05  # 5 cm/px safe fallback
-    return alt_m * (sensor_w_mm / focal_mm) / frame_w_px
-
-
-def sky_boundary_row(gimbal_pitch_deg: float, frame_h_px: int) -> int:
-    """
-    Pixel row below which ground content begins.
-
-    Nadir (pitch = -90°) → entire frame is ground → row 0.
-    Oblique (pitch approaches 0°) → up to 60% of frame may be sky.
-
-    We exclude sky rows from the KLT grid because sky pixels violate the
-    flat-ground homography assumption and corrupt the warp estimate.
-    """
-    pitch_abs = abs(gimbal_pitch_deg)          # 90 = nadir, 0 = horizontal
-    sky_frac  = max(0.0, (90.0 - pitch_abs) / 90.0) * 0.60
-    return int(sky_frac * frame_h_px)
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Geo-projection helpers  (inline mirror of SpatialEngine from core/spatial.py)
-# ─────────────────────────────────────────────────────────────────────────────
-
-def frame_corners(
-    lat: float, lon: float,
-    alt_m: float, gimbal_yaw_deg: float,
-    img_w: int, img_h: int,
-    sensor_w_mm: float, focal_mm: float,
-) -> tuple:
-    """
-    Compute the WGS84 ground-plane corners (nw, ne, se, sw) of a camera frame.
-    Mirrors SpatialEngine.compute_footprint() — same math, no class dependency.
-
-    Assumes flat-earth, nadir projection (pitch = -90°); yaw rotates footprint.
-    Consistent with how TAE uses compute_footprint() throughout.
-
-    Returns
-    -------
-    (nw, ne, se, sw) where each is a (lat, lon) tuple.
-    """
-    ground_w = alt_m * sensor_w_mm / focal_mm
-    # Derive sensor height from aspect ratio (assumes square pixels)
-    ground_h = ground_w * (img_h / img_w)
-    hw, hh   = ground_w / 2, ground_h / 2
-
-    # Corners in local NED frame — matches spatial.py sign convention exactly
-    corners_ned = np.array([
-        [ hh, -hw],   # NW: +north, -east
-        [ hh,  hw],   # NE: +north, +east
-        [-hh,  hw],   # SE: -north, +east
-        [-hh, -hw],   # SW: -north, -east
-    ])
-
-    yr = math.radians(gimbal_yaw_deg)
-    R  = np.array([[math.cos(yr), -math.sin(yr)],
-                   [math.sin(yr),  math.cos(yr)]])
-    rot = (R @ corners_ned.T).T
-
-    m_lat = 111320.0
-    m_lon = 111320.0 * math.cos(math.radians(lat))
-    corners = [(lat + n / m_lat, lon + e / m_lon) for n, e in rot]
-    return tuple(corners)   # (nw, ne, se, sw)
-
-
-def oblique_frame_corners(
-    lat: float, lon: float,
-    alt_m: float, gimbal_yaw_deg: float, gimbal_pitch_deg: float,
-    img_w: int, img_h: int,
-    sensor_w_mm: float, focal_mm: float,
-) -> Optional[tuple]:
-    """
-    Compute the ground-plane intersections of the four image corner rays
-    for an oblique camera at ANY gimbal pitch (including nadir).
-
-    The nadir frame_corners() assumes pitch = −90° and produces a rectangle
-    ±(alt × sensor/focal)/2 around the drone.  For an oblique shot at −30°
-    to −45° pitch, this is completely wrong: the true footprint is a deep
-    trapezoid that extends hundreds of metres forward and has very different
-    aspect ratios near vs. far.  Using the wrong footprint means pixel_to_geo
-    gives nonsense coordinates for any object more than ~56 m from nadir.
-
-    This function traces the actual 3-D ray from the camera through each
-    image corner and intersects it with the ground plane (z = 0).
-
-    Camera convention
-    -----------------
-    gimbal_pitch_deg :
-      −90 = nadir (pointing straight down)
-      −45 = 45° below horizontal (looking diagonally forward-down)
-        0 = horizontal
-    gimbal_yaw_deg   : clockwise from north (0 = camera looking north)
-
-    Returns
-    -------
-    (nw, ne, se, sw) as (lat, lon) tuples in image-corner order
-    (TL, TR, BR, BL), which matches the bilinear convention expected by
-    pixel_to_geo.  Returns None if any corner ray points above horizontal
-    (i.e., the camera is so shallow that part of the image shows sky).
-    """
-    f_px = focal_mm / sensor_w_mm * img_w   # focal length in pixels
-
-    P = math.radians(gimbal_pitch_deg)       # −π/2 = nadir
-    Y = math.radians(gimbal_yaw_deg)
-
-    # Camera axes expressed in world ENU (x = east, y = north, z = up)
-    # Optical axis (camera z, pointing forward/down):
-    cz_e =  math.cos(P) * math.sin(Y)   # east  (0 at nadir)
-    cz_n =  math.cos(P) * math.cos(Y)   # north (0 at nadir)
-    cz_u =  math.sin(P)                 # up    (−1 at nadir ← pointing down)
-
-    # Image-right axis (camera x):
-    cx_e =  math.cos(Y)
-    cx_n = -math.sin(Y)
-    cx_u =  0.0
-
-    # Image-down axis (camera y = optical × right, in right-hand sense):
-    cy_e = cz_n * cx_u - cz_u * cx_n   # = sin(P) · sin(Y)
-    cy_n = cz_u * cx_e - cz_e * cx_u   # = sin(P) · cos(Y)
-    cy_u = cz_e * cx_n - cz_n * cx_e   # = −cos(P)
-
-    m_lat = 111320.0
-    m_lon = 111320.0 * math.cos(math.radians(lat))
-
-    # Image corners in order (TL, TR, BR, BL) = bilinear (nw, ne, se, sw)
-    ground_pts = []
-    for pu, pv in ((0, 0), (img_w, 0), (img_w, img_h), (0, img_h)):
-        # Normalised image-plane offsets
-        rx = (pu - img_w / 2.0) / f_px
-        ry = (pv - img_h / 2.0) / f_px
-
-        # Ray direction in world ENU
-        r_e = rx * cx_e + ry * cy_e + cz_e
-        r_n = rx * cx_n + ry * cy_n + cz_n
-        r_u = rx * cx_u + ry * cy_u + cz_u
-
-        if r_u >= 0.0:         # ray pointing up or horizontal → no ground hit
-            return None
-        t   = -alt_m / r_u    # t > 0 since r_u < 0
-        ge  = t * r_e          # metres east  of drone nadir
-        gn  = t * r_n          # metres north of drone nadir
-        ground_pts.append((lat + gn / m_lat, lon + ge / m_lon))
-
-    return tuple(ground_pts)   # (nw, ne, se, sw)
-
-
-def pixel_ground_range(
-    cx: float, cy: float,
-    img_w: int, img_h: int,
-    alt_m: float,
-    gimbal_yaw_deg: float, gimbal_pitch_deg: float,
-    sensor_w_mm: float, focal_mm: float,
-) -> float:
-    """
-    Compute the horizontal ground distance (metres) from the camera nadir
-    to the ground intersection of the ray through pixel (cx, cy).
-
-    Unlike pixel_to_geo (bilinear within the footprint box), this uses the
-    true perspective ray, giving correct distances for oblique cameras at
-    any pixel — including near-horizon pixels that project thousands of
-    metres from nadir.
-
-    Returns float('inf') if the ray points above horizontal (sky pixels).
-    Used by the --max-range gate to suppress far-field blobs.
-    """
-    f_px = focal_mm / sensor_w_mm * img_w
-    P    = math.radians(gimbal_pitch_deg)
-    Y    = math.radians(gimbal_yaw_deg)
-
-    cz_e =  math.cos(P) * math.sin(Y)
-    cz_n =  math.cos(P) * math.cos(Y)
-    cz_u =  math.sin(P)
-
-    cx_e =  math.cos(Y);  cx_n = -math.sin(Y);  cx_u = 0.0
-
-    cy_e = cz_n * cx_u - cz_u * cx_n
-    cy_n = cz_u * cx_e - cz_e * cx_u
-    cy_u = cz_e * cx_n - cz_n * cx_e
-
-    rx = (cx - img_w / 2.0) / f_px
-    ry = (cy - img_h / 2.0) / f_px
-
-    r_e = rx * cx_e + ry * cy_e + cz_e
-    r_n = rx * cx_n + ry * cy_n + cz_n
-    r_u = rx * cx_u + ry * cy_u + cz_u
-
-    if r_u >= 0.0:
-        return float("inf")          # ray above horizontal → sky pixel
-    t = -alt_m / r_u
-    return math.hypot(t * r_e, t * r_n)   # metres from nadir
-
-
-def pixel_to_geo(
-    cx: float, cy: float,
-    img_w: int, img_h: int,
-    nw: tuple, ne: tuple, se: tuple, sw: tuple,
-) -> tuple:
-    """
-    Bilinear interpolation of a pixel position to WGS84 (lat, lon).
-    Mirrors SpatialEngine._pixel_to_wgs84().
-    """
-    u   = cx / img_w
-    v   = cy / img_h
-    lat = ((1 - v) * ((1 - u) * nw[0] + u * ne[0]) +
-                v   * ((1 - u) * sw[0] + u * se[0]))
-    lon = ((1 - v) * ((1 - u) * nw[1] + u * ne[1]) +
-                v   * ((1 - u) * sw[1] + u * se[1]))
-    return lat, lon
-
-
-def geo_to_pixel(
-    lat_t: float, lon_t: float,
-    img_w: int, img_h: int,
-    nw: tuple, ne: tuple, se: tuple, sw: tuple,
-    max_iter: int = 12,
-    tol:      float = 1e-9,
-) -> tuple:
-    """
-    Inverse bilinear interpolation: WGS84 (lat, lon) → pixel (cx, cy).
-    Uses Newton's method; typically converges to machine precision in 3–4 steps.
-
-    Works for any convex quadrilateral, including the yaw-rotated footprints
-    produced by frame_corners().
-    """
-    u, v = 0.5, 0.5   # initial guess: centre of frame
-
-    for _ in range(max_iter):
-        # Forward mapping at current (u, v)
-        lat_f = ((1 - v) * ((1 - u) * nw[0] + u * ne[0]) +
-                      v   * ((1 - u) * sw[0] + u * se[0]))
-        lon_f = ((1 - v) * ((1 - u) * nw[1] + u * ne[1]) +
-                      v   * ((1 - u) * sw[1] + u * se[1]))
-
-        # Jacobian  ∂(lat, lon) / ∂(u, v)
-        dlat_du = (1 - v) * (ne[0] - nw[0]) + v * (se[0] - sw[0])
-        dlat_dv = (1 - u) * (sw[0] - nw[0]) + u * (se[0] - ne[0])
-        dlon_du = (1 - v) * (ne[1] - nw[1]) + v * (se[1] - sw[1])
-        dlon_dv = (1 - u) * (sw[1] - nw[1]) + u * (se[1] - ne[1])
-
-        dlat = lat_t - lat_f
-        dlon = lon_t - lon_f
-
-        det = dlat_du * dlon_dv - dlat_dv * dlon_du
-        if abs(det) < 1e-20:
-            break
-
-        # Newton step  (Cramer's rule)
-        du = ( dlon_dv * dlat - dlat_dv * dlon) / det
-        dv = (-dlon_du * dlat + dlat_du * dlon) / det
-        u += du
-        v += dv
-
-        if abs(du) < tol and abs(dv) < tol:
-            break
-
-    return u * img_w, v * img_h
 
 
 def world_fixed_variance_test(track, n_scan: int = WF_N_SCAN) -> tuple[float, float]:
@@ -405,7 +122,7 @@ def world_fixed_variance_test(track, n_scan: int = WF_N_SCAN) -> tuple[float, fl
     n_geo = len(track.geo_history);  n_cam = len(track.camera_history)
     if n_geo < WF_MIN_SAMPLES or n_cam < WF_MIN_SAMPLES:
         return float("inf"), 0.0
-    n = min(n_geo, n_cam, WF_WINDOW_CAP)
+    n = min(n_geo, n_cam) if WF_WINDOW_CAP is None else min(n_geo, n_cam, WF_WINDOW_CAP)
     geos = track.geo_history[-n:];  cams = track.camera_history[-n:]
     lat_ref, lon_ref, _ = cams[0]
     m_lat = 111320.0;  m_lon = 111320.0 * math.cos(math.radians(lat_ref))
@@ -914,80 +631,6 @@ class MotionTracker:
     @property
     def all_confirmed_ever(self) -> list[MotionTrack]:
         return [t for t in (self._tracks + self._retired) if t.confirmed]
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Telemetry loading + interpolation
-# ─────────────────────────────────────────────────────────────────────────────
-def load_telemetry(video_path: Path, srt_path: Optional[Path]) -> list:
-    """
-    Load SRT / protobuf telemetry; return list of SRTFrame (may be empty).
-    """
-    if not _HAS_TAE:
-        log.warning("core.video not importable — running without telemetry. "
-                    "Add src/ to PYTHONPATH or run from project root.")
-        return []
-
-    # 1. Explicit sidecar
-    if srt_path and srt_path.exists():
-        log.info("SRT sidecar: %s", srt_path)
-        return SRTParser().parse(srt_path)
-
-    # 2. Auto-discover next to video
-    for cand in [
-        video_path.with_suffix(".SRT"),
-        video_path.with_suffix(".srt"),
-        video_path.parent / (video_path.stem + ".SRT"),
-    ]:
-        if cand.exists():
-            log.info("Auto-discovered SRT: %s", cand)
-            return SRTParser().parse(cand)
-
-    # 3. Embedded protobuf
-    log.info("No SRT found — probing embedded djmd telemetry …")
-    frames = DJIProtobufParser().parse(video_path)
-    if frames:
-        log.info("Embedded telemetry: %d frames", len(frames))
-        return frames
-
-    log.warning("No telemetry found — using fallback alt=%.0fm, nadir assumed",
-                FALLBACK_ALT_M)
-    return []
-
-
-def interpolate_telem(frames: list, ms: int):
-    """Return linearly-interpolated SRTFrame at video position `ms`."""
-    if not frames:
-        return None
-    if ms <= frames[0].timestamp_ms:
-        return frames[0]
-    if ms >= frames[-1].timestamp_ms:
-        return frames[-1]
-
-    # Binary search for bracketing pair
-    lo, hi = 0, len(frames) - 1
-    while lo < hi - 1:
-        mid = (lo + hi) // 2
-        if frames[mid].timestamp_ms <= ms:
-            lo = mid
-        else:
-            hi = mid
-
-    f0, f1 = frames[lo], frames[hi]
-    dt = f1.timestamp_ms - f0.timestamp_ms
-    if dt == 0:
-        return f0
-
-    t = (ms - f0.timestamp_ms) / dt
-    from dataclasses import replace
-    return replace(
-        f0,
-        lat          = f0.lat          + t * (f1.lat          - f0.lat),
-        lon          = f0.lon          + t * (f1.lon          - f0.lon),
-        alt_m        = f0.alt_m        + t * (f1.alt_m        - f0.alt_m),
-        gimbal_pitch = f0.gimbal_pitch + t * (f1.gimbal_pitch - f0.gimbal_pitch),
-        gimbal_yaw   = f0.gimbal_yaw   + t * (f1.gimbal_yaw   - f0.gimbal_yaw),
-    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -64,6 +64,7 @@ class StreamManager:
         self._segments_dir: Path | None = None
         self._telemetry_enabled  = False
         self._source_telem: list = []
+        self.geo_context = None          # core.georef.GeoContext for the source, if it has telemetry
         # Callbacks
         self._on_frames:      Callable | None = None   # Path A batch callback
         self._on_frame_telem: Callable | None = None   # Path B per-frame callback
@@ -118,6 +119,15 @@ class StreamManager:
 
         hls_dir.mkdir(parents=True, exist_ok=True)
         frames_dir.mkdir(parents=True, exist_ok=True)
+
+        # ── Georeferencing context (drongo): SRT sidecar first, then embedded ──
+        self.geo_context = None
+        if Path(url).is_file():
+            try:
+                from core.georef import GeoContext
+                self.geo_context = GeoContext.from_video(Path(url))
+            except Exception as exc:
+                logger.warning("GeoContext for %s failed: %s", url, exc)
 
         # ── Probe for embedded djmd telemetry ─────────────────────────────────
         djmd_idx = self._detect_djmd(url)

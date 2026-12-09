@@ -1152,7 +1152,7 @@ async def stream_start(request: Request):
             _motion_worker.start(
                 paths          = paths,
                 segments_dir   = segments_dir,
-                get_srt_frames = lambda: stream_mgr._source_telem,
+                get_geo        = lambda: stream_mgr.geo_context,
                 analyst        = analyst,
             )
         else:

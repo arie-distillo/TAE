@@ -1,7 +1,12 @@
 """
 motion_worker.py — Stateful Per-Frame Motion Processor
 
-Key design: H-accumulated camera position persists across segment boundaries.
+Computer vision (homography, foreground, blobs, tracking) lives here and in
+core.motion. Geometry does not: every frame comes with a drongo FrameGeometry
+from the mission's core.georef.GeoContext, and every pixel <-> ground question
+is put to it. The camera position is the telemetry's (GPS fixes, interpolated),
+in the same local frame as the ground points it is compared with.
+
 See stats() for diagnostic counters.
 """
 from __future__ import annotations
@@ -14,15 +19,13 @@ from typing import Optional
 
 import cv2
 import numpy as np
+from drongo import FrameGeometry, apply_h, relative_homography
 
 from core.motion import (
-    FALLBACK_ALT_M, FALLBACK_GIMBAL_PITCH,
     MOG2_HISTORY, MOG2_VAR_THRESHOLD, MORPH_KSIZE,
     WF_MIN_SAMPLES, WF_RETEST_EVERY, WF_MAX_EVALS,
     MAX_EXTRA_PERSIST, MATCH_DIST_M,
-    VLM_SNAPSHOT_INTERVAL, VLM_SNAP_LONG_EDGE,MATCH_DIST_PX_FALLBACK,
-    compute_gsd, sky_boundary_row,
-    oblique_frame_corners, frame_corners, pixel_to_geo, pixel_ground_range,
+    VLM_SNAPSHOT_INTERVAL, VLM_SNAP_LONG_EDGE, MATCH_DIST_PX_FALLBACK,
     estimate_homography, warp_frame,
     foreground_mog2, foreground_diff, foreground_flow,
     detect_blobs, apply_isolation_gate,
@@ -34,37 +37,43 @@ from core.motion import (
 
 logger = logging.getLogger(__name__)
 
+MIN_BLOB_AREA_PX = 4.0        # below this a blob is pixel noise whatever the GSD
+
+
+def scaled_geometry(geom: FrameGeometry, w: int, h: int) -> FrameGeometry:
+    """The same camera and pose for an image resized to w x h."""
+    if geom.img_size == (w, h):
+        return geom
+    return FrameGeometry(geom.pose, geom.intrinsics.scaled(w, h), geom.frame, geom.ground,
+                         R_world_from_cam=geom.R_world_from_cam, camera_enu_m=geom.camera_enu_m,
+                         min_depression_deg=geom.min_depression_deg, max_range_m=geom.max_range_m)
+
 
 class MotionProcessor:
     """
     Stateful per-frame motion detection processor.
 
-    Key design: H-accumulated camera position (cum_cam_delta_E/N) and GPS
-    anchor (cam_lat_ref/lon_ref) are INSTANCE state, persisted across segment
-    boundaries.  reset_segment() resets only the foreground model — geo state
-    is never touched.  This is the fix for the TAE bird-detection bug where
-    resetting these as local variables in _process_segment() caused coordinate
-    frame jumps in camera_history, corrupting the WF variance test.
+    reset_segment() resets only the foreground model. There is no geometric
+    state to carry across segments: the camera position of every frame comes
+    from telemetry through its FrameGeometry.
     """
 
     def __init__(self, cfg) -> None:
         self._cfg = cfg
         self._tracker = MotionTracker(persist=cfg.PERSIST_FRAMES,
-                               match_dist_px=MATCH_DIST_PX_FALLBACK)
+                                      match_dist_px=MATCH_DIST_PX_FALLBACK)
         self._mog2:      Optional[cv2.BackgroundSubtractorMOG2] = None
         self._prev_gray: Optional[np.ndarray] = None
-
-        # PERSISTENT ACROSS SEGMENTS — never reset between segments
-        self._cum_cam_delta_E: float = 0.0
-        self._cum_cam_delta_N: float = 0.0
-        self._cam_lat_ref:  Optional[float] = None
-        self._cam_lon_ref:  Optional[float] = None
+        self._prev_geom_det: Optional[FrameGeometry] = None
 
         self._warp_failures = 0
+        self._warp_from_telemetry = 0
+        self._h_disagreement_px: list[float] = []
         self._raw_blobs = 0
         self._gated_blobs = 0
         self._isolation_filtered = 0
         self._range_suppressed = 0
+        self._obs_off_ground = 0
         self._seen_track_ids: set = set()
         self._vlm_snapshots: list[tuple] = []
         self._vlm_suppressed = 0
@@ -73,17 +82,15 @@ class MotionProcessor:
         self._t_last: float = time.time()
 
     def reset_segment(self) -> None:
-        """
-        Call at every HLS segment boundary.
-        Resets foreground model only — H-accumulation and geo anchor persist.
-        """
+        """Call at a stream restart: resets the foreground model only."""
         self._mog2      = None
         self._prev_gray = None
+        self._prev_geom_det = None
 
     def process_frame(
         self,
         frame: np.ndarray,
-        telem,
+        geom: Optional[FrameGeometry],
         frame_idx: int,
         frame_ms: int,
         det_scale: float = 0.5,
@@ -95,7 +102,12 @@ class MotionProcessor:
         vlm_classify: bool = False,
         vlm_api_key: str = "",
         crops_dir: Optional[Path] = None,
+        pose_is_measured: bool = True,
     ) -> tuple[np.ndarray, list]:
+        """geom: drongo geometry of this frame at full resolution, or None
+        (no telemetry: no metric gates, no geo-positions, no world-fixed test).
+        pose_is_measured=False (an assumed, fixed pose): positions are kept for
+        display but the world-fixed test is not run; tracks become 'unverifiable'."""
         cfg = self._cfg
         self._proc_count += 1
         full_h, full_w = frame.shape[:2]
@@ -110,18 +122,21 @@ class MotionProcessor:
         ann_scale = det_scale / proc_scale
         morph_k = max(1, int(MORPH_KSIZE * det_scale / 0.5))
 
-        alt_m        = telem.alt_m        if telem else FALLBACK_ALT_M
-        gimbal_pitch = getattr(telem, "gimbal_pitch", FALLBACK_GIMBAL_PITCH) if telem else FALLBACK_GIMBAL_PITCH
-        gimbal_yaw   = getattr(telem, "gimbal_yaw", 0.0) if telem else 0.0
-        has_telem    = telem is not None and alt_m > 0
-
-        gsd_m  = compute_gsd(alt_m, cfg.SENSOR_W_MM, cfg.FOCAL_MM, det_w)
+        # ── Geometry at detection resolution ────────────────────────────────
+        geom_det = scaled_geometry(geom, det_w, det_h) if geom is not None else None
+        alt_m = float(geom.camera_enu_m[2]) if geom is not None else 0.0
+        gsd_m = 0.0                                  # reference GSD: centre of the visible ground
+        sky_row = 0
+        if geom_det is not None:
+            clip = geom_det.clip_row_px()
+            sky_row = det_h if clip is None else int(math.ceil(clip))
+            if clip is not None:
+                g = float(geom_det.gsd_m_per_px([[det_w / 2, (clip + det_h) / 2]])[0])
+                gsd_m = g if math.isfinite(g) and g > 0 else 0.0
         gsd_cm = gsd_m * 100.0
-        sky_row = sky_boundary_row(gimbal_pitch, det_h)
 
-        min_area = max(4.0, (cfg.MIN_OBJECT_M / max(gsd_m, 1e-9)) ** 2)
-        max_area = (cfg.MAX_OBJECT_M / max(gsd_m, 1e-9)) ** 2
-        self._tracker.match_dist_px = max(20.0, MATCH_DIST_M / max(gsd_m, 1e-9))
+        self._tracker.match_dist_px = (max(20.0, MATCH_DIST_M / gsd_m) if gsd_m > 0
+                                       else float(MATCH_DIST_PX_FALLBACK))
         isolation_radius_px = isolation_radius_m / gsd_m if isolation_radius_m > 0 and gsd_m > 0 else 0.0
 
         detect = cv2.resize(frame, (det_w, det_h), interpolation=cv2.INTER_AREA)
@@ -135,14 +150,25 @@ class MotionProcessor:
         H = None
 
         if self._prev_gray is not None:
-            H, n_inliers = estimate_homography(self._prev_gray, gray, sky_row=sky_row)
+            H, n_inliers = estimate_homography(self._prev_gray, gray, sky_row=min(sky_row, det_h - 1))
+            H_tel = None
+            if geom_det is not None and self._prev_geom_det is not None:
+                H_tel = relative_homography(self._prev_geom_det, geom_det)
+            if H is not None and H_tel is not None:
+                # telemetry health: how far the measured and the telemetry-predicted
+                # ground motion disagree, on a grid over the visible ground
+                gy, gx = np.mgrid[sky_row:det_h:max(1, det_h // 8), 0:det_w:max(1, det_w // 8)]
+                pts = np.column_stack([gx.ravel(), gy.ravel()]).astype(float)
+                if len(pts):
+                    d = np.linalg.norm(apply_h(H, pts) - apply_h(H_tel, pts), axis=1)
+                    self._h_disagreement_px.append(float(np.median(d)))
+            if H is None and H_tel is not None:
+                H = H_tel                              # KLT failed: warp by telemetry, not left unwarped
+                self._warp_from_telemetry += 1
             if H is not None:
                 warp_ok = True
                 scene_speed = math.hypot(float(H[0, 2]), float(H[1, 2]))
                 warped_prev = warp_frame(self._prev_gray, H, (det_h, det_w))
-                if gsd_m > 0:
-                    self._cum_cam_delta_E -= float(H[0, 2]) * gsd_m
-                    self._cum_cam_delta_N += float(H[1, 2]) * gsd_m
             else:
                 warped_prev = self._prev_gray
                 self._warp_failures += 1
@@ -167,7 +193,8 @@ class MotionProcessor:
 
         tracks: list = []
         if fg_mask is not None:
-            blobs, n_raw = detect_blobs(fg_mask, min_area, max_area, morph_k=morph_k)
+            blobs, n_raw = detect_blobs(fg_mask, MIN_BLOB_AREA_PX, float("inf"), morph_k=morph_k)
+            blobs = self._size_gate(blobs, geom_det, gsd_m)
             self._raw_blobs += n_raw
             if isolation_radius_px > 0:
                 n_before = len(blobs)
@@ -202,67 +229,46 @@ class MotionProcessor:
         else:
             self._tracker.update([], frame_idx)
 
-        # GPS anchor
-        if self._cam_lat_ref is None and has_telem and telem.lat != 0.0:
-            self._cam_lat_ref = telem.lat
-            self._cam_lon_ref = telem.lon
-
-        current_footprint = None
-        lat_c_refined = lon_c_refined = None
-        if self._cam_lat_ref is not None and has_telem:
-            try:
-                m_lat_r = 111320.0
-                m_lon_r = 111320.0 * math.cos(math.radians(self._cam_lat_ref))
-                lat_c_refined = self._cam_lat_ref + self._cum_cam_delta_N / m_lat_r
-                lon_c_refined = self._cam_lon_ref + self._cum_cam_delta_E / m_lon_r
-                current_footprint = oblique_frame_corners(
-                    lat=lat_c_refined, lon=lon_c_refined, alt_m=telem.alt_m,
-                    gimbal_yaw_deg=gimbal_yaw, gimbal_pitch_deg=gimbal_pitch,
-                    img_w=full_w, img_h=full_h,
-                    sensor_w_mm=cfg.SENSOR_W_MM, focal_mm=cfg.FOCAL_MM)
-                if current_footprint is None:
-                    current_footprint = frame_corners(
-                        lat=lat_c_refined, lon=lon_c_refined, alt_m=telem.alt_m,
-                        gimbal_yaw_deg=gimbal_yaw, img_w=full_w, img_h=full_h,
-                        sensor_w_mm=cfg.SENSOR_W_MM, focal_mm=cfg.FOCAL_MM)
-            except Exception:
-                current_footprint = None
-
-        if current_footprint is not None and tracks:
-            nw_c, ne_c, se_c, sw_c = current_footprint
+        # ── Geo observations: ground point (h = 0) and camera, both from drongo ──
+        if geom is not None and tracks:
+            C = geom.camera_enu_m
+            cam_lat, cam_lon = geom.frame.to_wgs84([C[:2]])[0]
             for track in tracks:
-                if len(track.geo_history) < track.hit_count:
-                    cx_full = track.cx * det_to_full
-                    cy_full = track.cy * det_to_full
-                    lat_g, lon_g = pixel_to_geo(cx_full, cy_full, full_w, full_h,
-                                                nw_c, ne_c, se_c, sw_c)
-                    if max_range_m > 0 and scene_speed > 1.0:
-                        dist_m = pixel_ground_range(cx_full, cy_full, full_w, full_h,
-                            telem.alt_m, gimbal_yaw, gimbal_pitch,
-                            cfg.SENSOR_W_MM, cfg.FOCAL_MM)
-                        if dist_m > max_range_m:
-                            if not track.suppressed:
-                                track.suppressed = True
-                                track.suppressed_by = "range"
-                                self._range_suppressed += 1
-                            continue
-                    track.geo_history.append((lat_g, lon_g))
-                if len(track.camera_history) < track.hit_count:
-                    track.camera_history.append((lat_c_refined, lon_c_refined, alt_m))
+                if len(track.geo_history) >= track.hit_count:
+                    continue                                   # one observation per hit
+                uv = np.array([[track.cx * det_to_full, track.cy * det_to_full]])
+                lat_g, lon_g = geom.pixel_to_lat_lon(uv)[0]
+                if not (math.isfinite(lat_g) and math.isfinite(lon_g)):
+                    self._obs_off_ground += 1                  # at or above the horizon
+                    continue
+                if max_range_m > 0 and float(geom.ground_range_m(uv)[0]) > max_range_m:
+                    if not track.suppressed:
+                        track.suppressed = True
+                        track.suppressed_by = "range"
+                        self._range_suppressed += 1
+                    continue
+                track.geo_history.append((float(lat_g), float(lon_g)))
+                track.camera_history.append((float(cam_lat), float(cam_lon), float(C[2])))
 
+        # ── World-fixed test ────────────────────────────────────────────────
         _wf_thr = cfg.WF_THRESHOLD_M
         # world_fixed becomes permanent after WF_MAX_EVALS evaluations (8, 23, 38 obs by default)
         sticky_n = WF_MIN_SAMPLES + (WF_MAX_EVALS - 1) * WF_RETEST_EVERY
         for track in tracks:
-
+            if not pose_is_measured or geom is None:
+                if track.confirmed and track.wf_status == "pending":
+                    track.wf_status = "unverifiable"           # camera motion unknown
+                continue
             if track.wf_status == "world_fixed" and track.last_wf_test_n >= sticky_n:
-                continue   # sticky only after WF_MAX_EVALS evaluations
+                continue
             n_obs = len(track.geo_history)
             if n_obs < WF_MIN_SAMPLES:
                 continue
             if not (n_obs == WF_MIN_SAMPLES or
                     (n_obs - WF_MIN_SAMPLES) % WF_RETEST_EVERY == 0):
                 continue
+            if track.last_wf_test_n == n_obs:
+                continue                                       # no new observation since
 
             min_var, best_h = world_fixed_variance_test(track)
             track.wf_variance_m = min_var
@@ -276,7 +282,7 @@ class MotionProcessor:
                 track.wf_status     = "world_fixed"
                 if not was:
                     logger.debug("  ○ T%d world-fixed var=%.3fm h=%.0fm baseline=%.2fm",
-                                track.track_id, min_var, best_h, track.cam_baseline_m)
+                                 track.track_id, min_var, best_h, track.cam_baseline_m)
             else:
                 track.wf_status = "clear"
                 if track.suppressed_by == "world_fixed":   # re-evaluation reversed the verdict
@@ -311,7 +317,31 @@ class MotionProcessor:
             min_confidence=min_conf,
         )
         self._prev_gray = gray
+        self._prev_geom_det = geom_det
         return annotated, tracks
+
+    def _size_gate(self, blobs: list[dict], geom_det: Optional[FrameGeometry], gsd_ref: float) -> list[dict]:
+        """Physical size gate, with the GSD at each blob's own position (it varies
+        several-fold across an oblique frame). Blobs off the visible ground use the
+        reference GSD; without geometry only the pixel floor applies."""
+        if not blobs or (geom_det is None and gsd_ref <= 0):
+            return blobs
+        cfg = self._cfg
+        if geom_det is not None:
+            uv = np.array([[b["cx"], b["cy"]] for b in blobs])
+            gsd = geom_det.gsd_m_per_px(uv)
+            gsd = np.where(np.isfinite(gsd) & (gsd > 0), gsd, gsd_ref)
+        else:
+            gsd = np.full(len(blobs), gsd_ref)
+        out = []
+        for b, g in zip(blobs, gsd):
+            if g <= 0:
+                out.append(b)
+                continue
+            area_m2 = b["area"] * g * g
+            if cfg.MIN_OBJECT_M ** 2 <= area_m2 <= cfg.MAX_OBJECT_M ** 2:
+                out.append(b)
+        return out
 
     def run_vlm_postprocess(self, snap_scale: float, api_key: str) -> int:
         if not self._vlm_snapshots or not _HAS_OPENAI or not api_key:
@@ -327,14 +357,18 @@ class MotionProcessor:
     def stats(self) -> dict:
         all_conf = self._tracker.all_confirmed_ever
         n_sup    = sum(1 for t in all_conf if t.suppressed)
+        hd = self._h_disagreement_px
         return {
             "confirmed_tracks":   len(self._seen_track_ids),
             "suppressed_tracks":  n_sup,
             "visible_movers":     len(all_conf) - n_sup,
             "vlm_suppressed":     self._vlm_suppressed,
             "warp_failures":      self._warp_failures,
+            "warp_from_telemetry": self._warp_from_telemetry,
+            "h_disagreement_px_median": round(float(np.median(hd)), 2) if hd else None,
             "blobs_raw":          self._raw_blobs,
             "blobs_passed_gate":  self._gated_blobs,
             "range_suppressed":   self._range_suppressed,
             "isolation_filtered": self._isolation_filtered,
+            "observations_off_ground": self._obs_off_ground,
         }

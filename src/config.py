@@ -164,6 +164,14 @@ class Settings(BaseSettings):
     SENSOR_HEIGHT_MM: float = 4.7
     FOCAL_LENGTH_MM:  float = 4.5
 
+    # ── Camera model for drongo geometry (core/georef.py) ────────────────────
+    # Only the ratio sensor width / focal length matters (horizontal field of
+    # view); aspect ratio and pixel size follow the actual frame size.
+    CAMERA_PRESET:      str   = ""     # drongo preset, e.g. "mavic3_wide"; empty = the two values below
+    CAMERA_SENSOR_W_MM: float = 6.3
+    CAMERA_FOCAL_MM:    float = 4.5
+    TELEMETRY_TIME_OFFSET_MS: int = 0  # telemetry clock vs video (drongo run_video measures it)
+
     # ── Video ingestion ──────────────────────────────────────────────────────
     VIDEO_SAMPLE_INTERVAL_SEC: float = 2.0   # fixed interval (used when adaptive=False)
     VIDEO_ADAPTIVE_SAMPLING:   bool  = True  # compute interval from SRT altitude+speed

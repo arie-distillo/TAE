@@ -22,7 +22,7 @@ Integration steps
 
 Public interface of MotionDetectionWorker is identical to the old version:
     __init__()
-    start(paths, segments_dir, get_srt_frames, analyst)
+    start(paths, segments_dir, get_geo, analyst)
     stop()
     frames_processed  (property)
 """
@@ -44,8 +44,7 @@ import cv2
 from config import settings, MissionPaths
 from core.app_state import _state
 from core.motion_worker import MotionProcessor
-from core.motion import interpolate_telem
-from core.video import SRTFrame
+from core.georef import GeoContext
 
 logger = logging.getLogger("TAE.MotionWorker")
 
@@ -132,7 +131,8 @@ class MotionDetectionWorker:
 
     Lifecycle (identical to the old implementation — main.py is unchanged):
         1. Instantiate once at module level.
-        2. Call start(paths, segments_dir, get_srt_frames, analyst).
+        2. Call start(paths, segments_dir, get_geo, analyst); get_geo() returns the
+           mission's GeoContext (drongo geometry) or None when there is no telemetry.
         3. Worker polls segments_dir; processes each completed segment via
            MotionProcessor (core.motion_worker).
         4. Call stop() when the stream ends.
@@ -143,7 +143,7 @@ class MotionDetectionWorker:
         self._running:        bool = False
         self._paths:          Optional[MissionPaths] = None
         self._segments_dir:   Optional[Path] = None
-        self._get_srt_frames: Optional[Callable] = None
+        self._get_geo: Optional[Callable[[], Optional[GeoContext]]] = None
         self._processor:      Optional[MotionProcessor] = None
         self._frames_processed: int = 0
         self._segment_base_ms:  int = 0
@@ -157,7 +157,7 @@ class MotionDetectionWorker:
         self,
         paths:          MissionPaths,
         segments_dir:   Path,
-        get_srt_frames: Optional[Callable] = None,
+        get_geo:        Optional[Callable[[], Optional[GeoContext]]] = None,
         analyst         = None,              # kept for API compatibility; unused
     ) -> None:
         if self._running:
@@ -165,7 +165,7 @@ class MotionDetectionWorker:
 
         self._paths          = paths
         self._segments_dir   = segments_dir
-        self._get_srt_frames = get_srt_frames
+        self._get_geo       = get_geo
         self._frames_processed = 0
         self._segment_base_ms  = 0
         self._logged_state: dict = {}   # track_id -> (confirmed, wf_status) last logged
@@ -241,16 +241,18 @@ class MotionDetectionWorker:
 
     def _process_segment(self, seg_path: Path) -> None:
         """Process every frame of one completed HLS segment."""
-        srt_frames = self._get_srt_frames() if self._get_srt_frames else []
+        geo = self._get_geo() if self._get_geo else None
 
         # ── Telemetry diagnostic ──────────────────────────────────────────────────
-        if not srt_frames:
-            logger.warning("MotionWorker: %s — srt_frames EMPTY, WF filter disabled",
-                        seg_path.name)
+        if geo is None:
+            logger.warning("MotionWorker: %s — no telemetry: no geo-positions, WF filter disabled",
+                           seg_path.name)
+        elif not geo.pose_is_measured:
+            logger.warning("MotionWorker: %s — assumed fixed pose (%s): WF filter disabled",
+                           seg_path.name, geo.source)
         else:
-            logger.info("MotionWorker: %s — %d telem frames, first alt=%.0fm lat=%.4f",
-                        seg_path.name, len(srt_frames),
-                        srt_frames[0].alt_m, srt_frames[0].lat)
+            logger.info("MotionWorker: %s — telemetry %s, %d samples",
+                        seg_path.name, geo.source, len(geo.track))
             
         cap = cv2.VideoCapture(str(seg_path))
         if not cap.isOpened():
@@ -279,12 +281,14 @@ class MotionDetectionWorker:
             video_abs_ms = self._segment_base_ms + int(
                 frame_local_idx * 1000 / src_fps
             )
-            telem = interpolate_telem(srt_frames, video_abs_ms)
+            h_px, w_px = frame_bgr.shape[:2]
+            geom = geo.geometry(video_abs_ms, w_px, h_px) if geo is not None else None
 
             try:
                 annotated, tracks = self._processor.process_frame(
                     frame          = frame_bgr,
-                    telem          = telem,
+                    geom           = geom,
+                    pose_is_measured = geo is not None and geo.pose_is_measured,
                     frame_idx      = self._frames_processed,
                     frame_ms       = video_abs_ms,
                     det_scale      = self._det_scale,

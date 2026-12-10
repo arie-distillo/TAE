@@ -134,7 +134,6 @@ def cmd_run(a) -> None:
         tdicts.append(d)
     fixtures = {
         "video": video.name, "telemetry": a.telemetry,
-        "wf_threshold_m": cfg.WF_THRESHOLD_M,
         "frame_size": [int(frame_w), int(frame_h)] if i else None,
         "local_frame_origin": None if geo is None else [geo.frame.ref_lat_deg, geo.frame.ref_lon_deg],
         "camera": None if geo is None else {"sensor_w_mm": geo.camera.sensor_w_mm, "focal_mm": geo.camera.focal_mm},

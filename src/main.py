@@ -2403,22 +2403,6 @@ def _stream_on_frames(paths, lat, lon):
     _state['ingested']    = True
     logger.info('Stream (anchor): %d tiles from %d frames', tiles_ok, len(paths))
 
-    # ── feed motion worker ────────────────────────────────────────
-    if _state.get("motion_enabled"):
-        from core.video import SRTFrame as _SRTFrame
-        _alt = float(_state.get("mean_alt_m", 80.0))
-        for i, p in enumerate(paths):
-            _motion_worker.enqueue(p, _SRTFrame(
-                frame_idx    = i,
-                timestamp_ms = i * 100,
-                lat          = lat,
-                lon          = lon,
-                alt_m        = _alt,
-                gimbal_pitch = -90.0,
-                gimbal_yaw   = 0.0,
-                gimbal_roll  = 0.0,
-            ))
-
 
 def _get_active_track_positions() -> list[tuple[float, float]]:
     """

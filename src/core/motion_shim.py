@@ -64,14 +64,11 @@ def _cfg_from_settings() -> types.SimpleNamespace:
     """
     s = settings
     cfg = types.SimpleNamespace()
-    cfg.SENSOR_W_MM        = getattr(s, "MOTION_SENSOR_W_MM",        6.3)
-    cfg.FOCAL_MM           = getattr(s, "MOTION_FOCAL_MM",            4.5)
     cfg.MIN_OBJECT_M       = getattr(s, "MOTION_MIN_OBJECT_M",        0.2)
     cfg.MAX_OBJECT_M       = getattr(s, "MOTION_MAX_OBJECT_M",       50.0)
     cfg.ISOLATION_RADIUS_M = getattr(s, "MOTION_ISOLATION_RADIUS_M",  0.0)
     cfg.MAX_RANGE_M        = getattr(s, "MOTION_MAX_RANGE_M",          0.0)
     cfg.PERSIST_FRAMES     = getattr(s, "MOTION_PERSIST_FRAMES",       16)
-    cfg.WF_THRESHOLD_M     = getattr(s, "MOTION_WF_THRESHOLD_M",       0.5)
     cfg.PROCESS_SCALE      = getattr(s, "MOTION_PROCESS_SCALE",        0.5)
     cfg.MIN_CONFIDENCE     = getattr(s, "MOTION_MIN_CONFIDENCE",       0.70)
     cfg.VLM_ENABLED        = getattr(s, "MOTION_VLM_ENABLED",         False)
@@ -79,7 +76,6 @@ def _cfg_from_settings() -> types.SimpleNamespace:
     cfg.PERSIST_SPEED_STEP = getattr(s, "MOTION_PERSIST_SPEED_STEP",   5.0)
     cfg.ATTITUDE_REFINE    = getattr(s, "MOTION_ATTITUDE_REFINE",      True)
     cfg.MIN_BLOB_AREA_PX   = getattr(s, "MOTION_MIN_BLOB_AREA_PX",    10.0)
-    cfg.WF_METHOD          = getattr(s, "MOTION_WF_METHOD",   "fixed_point")
     cfg.TERRAIN            = getattr(s, "MOTION_TERRAIN",           "urban")
     cfg.TERRAIN_RELIEF_M   = getattr(s, "MOTION_TERRAIN_RELIEF_M",   300.0)
     cfg.WF_H_MIN_M         = getattr(s, "MOTION_WF_H_MIN_M",          None)

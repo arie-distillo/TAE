@@ -5,10 +5,9 @@ Pure algorithms, data structures, and annotation for the TAE motion pipeline.
 No I/O, no threading, no CLI concerns.
 
 Imported by:
-  motion_worker.py  — stateful per-frame processor (standalone + TAE)
-  motion_driver.py  — CLI driver (standalone only)
-
-TAE integration: drop this file into src/core/ and import from there.
+  core/motion_worker.py  — stateful per-frame processor
+  core/motion_shim.py    — the app's worker (HLS segments)
+  tests/motion_replay.py — offline runs on a video file and the regression gate
 """
 from __future__ import annotations
 
@@ -79,11 +78,6 @@ DEFAULT_MIN_DISPLACEMENT = 0.0
 
 WF_MIN_SAMPLES   = 8      # min observations for a stable height-scan fit
 WF_RETEST_EVERY  = 15
-WF_N_SCAN        = 60
-WF_THRESHOLD_M   = 0.5            # calibrated: static crane ~0.2–0.4 m, bird ~0.7–1.7 m
-WF_RECOVERY_FACTOR = 2.0          # hysteresis: only un-suppress at factor × threshold
-WF_WINDOW_CAP = None  # max observations in the WF scan; None = the track's whole history
-WF_MAX_EVALS  = 3     # WF evaluations before a world_fixed verdict becomes permanent
 
 VLM_MODEL              = "qwen/qwen-2.5-vl-72b-instruct"
 VLM_SNAPSHOT_INTERVAL  = 90
@@ -116,63 +110,6 @@ def confidence_color(conf: float) -> tuple:
 # (core.georef.GeoContext). No camera maths in this module.
 # ─────────────────────────────────────────────────────────────────────────────
 
-
-def world_fixed_variance_test(track, n_scan: int = WF_N_SCAN) -> tuple[float, float]:
-    """NumPy-vectorised world-fixed variance test. ~30× faster than pure Python."""
-    n_geo = len(track.geo_history);  n_cam = len(track.camera_history)
-    if n_geo < WF_MIN_SAMPLES or n_cam < WF_MIN_SAMPLES:
-        return float("inf"), 0.0
-    n = min(n_geo, n_cam) if WF_WINDOW_CAP is None else min(n_geo, n_cam, WF_WINDOW_CAP)
-    geos = track.geo_history[-n:];  cams = track.camera_history[-n:]
-    lat_ref, lon_ref, _ = cams[0]
-    m_lat = 111320.0;  m_lon = 111320.0 * math.cos(math.radians(lat_ref))
-    cam_E = np.array([(lo-lon_ref)*m_lon for _,lo,_  in cams])
-    cam_N = np.array([(la-lat_ref)*m_lat for la,_,_  in cams])
-    gnd_E = np.array([(lo-lon_ref)*m_lon for _,lo    in geos])
-    gnd_N = np.array([(la-lat_ref)*m_lat for la,_    in geos])
-    alts  = np.array([alt_c              for _,_,alt_c in cams])
-    alt_max = float(alts.max())
-    # store baseline for diagnostics — not used as a gate
-    track.cam_baseline_m = math.sqrt(float(np.var(cam_E) + np.var(cam_N))) * math.sqrt(12)
-
-    def _scan(h_arr):
-        valid = (alts[None,:] > h_arr[:,None]) & (alts[None,:] > 0)
-        frac  = np.where(valid, (alts[None,:]-h_arr[:,None])/alts[None,:], 0.0)
-        W_E   = np.where(valid, cam_E[None,:]+(gnd_E[None,:]-cam_E[None,:])*frac, np.nan)
-        W_N   = np.where(valid, cam_N[None,:]+(gnd_N[None,:]-cam_N[None,:])*frac, np.nan)
-        n_ok  = valid.sum(axis=1)
-        with np.errstate(invalid="ignore"):
-            var = np.nanvar(W_E, axis=1) + np.nanvar(W_N, axis=1)
-        var[n_ok < 3] = np.inf
-        i = int(np.argmin(var))
-        return float(np.sqrt(var[i])), float(h_arr[i])
-
-    h_max = alt_max * 0.95;  h_step = h_max / max(n_scan-1, 1)
-    best_v, best_h = _scan(np.linspace(0.0, h_max, n_scan))
-    lo = max(0.0, best_h-h_step);  hi = min(h_max, best_h+h_step)
-    fv, fh = _scan(np.linspace(lo, hi, 21))
-    if fv < best_v: best_v, best_h = fv, fh
-    return best_v, best_h
-
-
-def _wf_update_confidence(track, min_var: float, wf_threshold: float) -> None:
-    """
-    Update track.confidence after a world-fixed variance test.
-    Called only for non-suppressed tracks (suppressed tracks keep confidence 0).
-
-    Score components:
-      WF variance (65%): ramps from 0 at threshold to 1 at 3× threshold
-      Track lifetime (25%): caps at 60 frames confirmed
-      Miss penalty (10%): proportion of total life spent as misses
-    """
-    var_conf  = min(1.0, max(0.0,
-                    (min_var - wf_threshold) / max(2.0 * wf_threshold, 1e-9)))
-    hit_conf  = min(1.0, track.hit_count / 60.0)
-    miss_rate = track.miss_count / max(track.hit_count + track.miss_count, 1)
-    track.confidence = 0.65 * var_conf + 0.25 * hit_conf + 0.10 * (1.0 - miss_rate)
-
-
-# ─────────────────────────────────────────────────────────────────────────────
 def estimate_homography(
     prev_gray:  np.ndarray,
     curr_gray:  np.ndarray,
@@ -508,7 +445,7 @@ class MotionTrack:
     history:     list = field(default_factory=list)    # (cx, cy) per hit
     geo_history: list = field(default_factory=list)    # (lat_g, lon_g) per hit — ground projection
     camera_history: list = field(default_factory=list) # (lat_c, lon_c, alt_c) per hit — camera pos
-    # Diagnostics populated by world_fixed_variance_test
+    # Diagnostics of the fixed-point fit (core/motion_geo.py)
     wf_variance_m: float = -1.0   # minimum world-frame variance (m); -1 = not yet tested
     wf_best_h_m:   float = -1.0   # altitude (m) that minimised variance
     suppressed_by: str   = ""     # "world_fixed" | "range" | "vlm" | ""
@@ -657,7 +594,6 @@ def annotate(
     effective_persist: int   = 3,
     isolation_radius_px: float = 0.0,
     live_fps:            float = 0.0,
-    wf_threshold:        float = 0.5,    # used for per-track confidence colour
     min_confidence:      float = 0.70,   # tracks below this are not drawn
 ) -> np.ndarray:
     """

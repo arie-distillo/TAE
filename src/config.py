@@ -114,13 +114,9 @@ class Settings(BaseSettings):
     MOTION_VLM_SNAPSHOT_INTERVAL:  int   = 90     # frames between VLM calls
     MOTION_SHOW_CIRCLES:           bool  = False  # lines only by default; True adds start/end dots
 
-    # Tuned pipeline parameters — calibrated against the standalone test tool
-    # (tools/test_motion.py best-config: --persist 16 --wf-threshold 0.5
-    #  --min-object 0.2 --min-confidence 0.70)
+    # Pipeline parameters; check changes with tests/motion_replay.py run + gate
 
     # ── Motion pipeline  ───────────────────────────────────────────────
-    MOTION_SENSOR_W_MM:       float = 6.3
-    MOTION_FOCAL_MM:          float = 4.5
     MOTION_MIN_OBJECT_M:      float = 0.2     # minimum object dimension gate (metres)
     MOTION_MAX_OBJECT_M:      float = 50.0    # maximum object dimension gate (metres)
     MOTION_ISOLATION_RADIUS_M: float = 0.0
@@ -130,12 +126,6 @@ class Settings(BaseSettings):
     #                                           WF pre-filter to fire at confirmation.
     #                                           3 (old default) let parallax artefacts
     #                                           confirm before the WF test could run.
-    MOTION_WF_THRESHOLD_M:    float = 0.5     # world-space RMS spread (m) below which
-    #                                           a track is classified as world-fixed.
-    #                                           0.4 (old default) was too lenient —
-    #                                           FP tracks with variance 0.9–1.2 m passed
-    #                                           through and scored confidence > 0.70.
-    MOTION_WF_RECOVERY_FACTOR: float = 2.0
     MOTION_PROCESS_SCALE:     float = 0.5     # detect-resolution scale factor
     MOTION_MIN_CONFIDENCE:    float = 0.70 # minimum confidence to show a track in
     #                                        the Monitor panel / recorded video.
@@ -176,7 +166,6 @@ class Settings(BaseSettings):
     MOTION_ATTITUDE_REFINE: bool  = True   # refine gimbal angles from the image (core/attitude.py)
     MOTION_ATTITUDE_TAU_S:  float = 5.0    # seconds over which the refinement decays to telemetry
     # ── World-fixed (static tall object) test: fixed point on camera rays (core/motion_geo.py) ──
-    MOTION_WF_METHOD:        str   = "fixed_point"  # "fixed_point" | "legacy" (old variance scan)
     MOTION_TERRAIN:          str   = "urban"  # urban | open_flat | open_mountain: allowed heights of fixed points
     MOTION_TERRAIN_RELIEF_M: float = 300.0    # open_mountain: terrain within +- this of the takeoff point
     MOTION_WF_H_MIN_M: float | None = None    # override the terrain profile's height range

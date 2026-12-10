@@ -29,13 +29,12 @@ from drongo import PoseSigma
 
 from core.motion import (
     MOG2_HISTORY, MOG2_VAR_THRESHOLD, MORPH_KSIZE,
-    WF_MIN_SAMPLES, WF_RETEST_EVERY, WF_MAX_EVALS,
+    WF_MIN_SAMPLES, WF_RETEST_EVERY,
     MAX_EXTRA_PERSIST, MATCH_DIST_M,
     VLM_SNAPSHOT_INTERVAL, VLM_SNAP_LONG_EDGE, MATCH_DIST_PX_FALLBACK,
     estimate_homography, warp_frame,
     foreground_mog2, foreground_diff, foreground_flow,
     detect_blobs, apply_isolation_gate, clean_mask,
-    world_fixed_variance_test, _wf_update_confidence,
     MotionTrack, MotionTracker,
     annotate, DEFAULT_MIN_CONFIDENCE,
     vlm_classify_visible_movers, _HAS_OPENAI,
@@ -332,7 +331,6 @@ class MotionProcessor:
             self._tracker.update([], frame_idx)
 
         # ── Geo observations: ground point (h = 0) and camera, both from drongo ──
-        fixed_point = getattr(cfg, "WF_METHOD", "fixed_point") == "fixed_point"
         if geom is not None and tracks:
             C = geom.camera_enu_m
             cam_lat, cam_lon = geom.frame.to_wgs84([C[:2]])[0]
@@ -357,67 +355,26 @@ class MotionProcessor:
                     continue
                 track.geo_history.append((float(lat_g), float(lon_g)))
                 track.camera_history.append((float(cam_lat), float(cam_lon), float(C[2])))
-                if fixed_point:
-                    o = motion_geo.observe(geom, uv[0], getattr(cfg, "CENTROID_SIGMA_PX", 2.0), pose_sigma)
-                    if o is not None:
-                        track.obs.append(o)
+                o = motion_geo.observe(geom, uv[0], getattr(cfg, "CENTROID_SIGMA_PX", 2.0), pose_sigma)
+                if o is not None:
+                    track.obs.append(o)
 
-        # ── World-fixed test ────────────────────────────────────────────────
-        _wf_thr = cfg.WF_THRESHOLD_M
-        # world_fixed becomes permanent after WF_MAX_EVALS evaluations (8, 23, 38 obs by default)
-        sticky_n = WF_MIN_SAMPLES + (WF_MAX_EVALS - 1) * WF_RETEST_EVERY
-        if fixed_point:
-            # chi-square fixed-point test on camera rays (core/motion_geo.py)
-            for track in tracks:
-                if not pose_is_measured or geom is None:
-                    if track.confirmed and track.wf_status == "pending":
-                        track.wf_status = "unverifiable"       # camera motion unknown
-                    continue
-                if track.confirmed and track.wf_status == "pending" and track.off_ground > max(len(track.obs), 8):
-                    track.wf_status = "unlocatable"            # looks above the horizon
-                    continue
-                n_obs = len(track.obs)
-                if n_obs < WF_MIN_SAMPLES or track.last_wf_test_n == n_obs:
-                    continue
-                if not (n_obs == WF_MIN_SAMPLES or (n_obs - WF_MIN_SAMPLES) % WF_RETEST_EVERY == 0):
-                    continue
-                track.last_wf_test_n = n_obs
-                motion_geo.classify(track, cfg)
-        for track in ([] if fixed_point else tracks):        # legacy: world_fixed_variance_test
+        # ── World-fixed test: chi-square fixed point on camera rays (core/motion_geo.py) ──
+        for track in tracks:
             if not pose_is_measured or geom is None:
                 if track.confirmed and track.wf_status == "pending":
                     track.wf_status = "unverifiable"           # camera motion unknown
                 continue
-            if track.wf_status == "world_fixed" and track.last_wf_test_n >= sticky_n:
+            if track.confirmed and track.wf_status == "pending" and track.off_ground > max(len(track.obs), 8):
+                track.wf_status = "unlocatable"                # looks above the horizon
                 continue
-            n_obs = len(track.geo_history)
-            if n_obs < WF_MIN_SAMPLES:
+            n_obs = len(track.obs)
+            if n_obs < WF_MIN_SAMPLES or track.last_wf_test_n == n_obs:
                 continue
-            if not (n_obs == WF_MIN_SAMPLES or
-                    (n_obs - WF_MIN_SAMPLES) % WF_RETEST_EVERY == 0):
+            if not (n_obs == WF_MIN_SAMPLES or (n_obs - WF_MIN_SAMPLES) % WF_RETEST_EVERY == 0):
                 continue
-            if track.last_wf_test_n == n_obs:
-                continue                                       # no new observation since
-
-            min_var, best_h = world_fixed_variance_test(track)
-            track.wf_variance_m = min_var
-            track.wf_best_h_m   = best_h
             track.last_wf_test_n = n_obs
-
-            if min_var < _wf_thr:
-                was = track.suppressed
-                track.suppressed    = True
-                track.suppressed_by = "world_fixed"
-                track.wf_status     = "world_fixed"
-                if not was:
-                    logger.debug("  ○ T%d world-fixed var=%.3fm h=%.0fm baseline=%.2fm",
-                                 track.track_id, min_var, best_h, track.cam_baseline_m)
-            else:
-                track.wf_status = "clear"
-                if track.suppressed_by == "world_fixed":   # re-evaluation reversed the verdict
-                    track.suppressed    = False
-                    track.suppressed_by = ""
-                _wf_update_confidence(track, min_var, _wf_thr)
+            motion_geo.classify(track, cfg)
 
         # ── Residual-motion test (after the fixed-point test, can only make movers static) ──
         if self._residual is not None and geom_det is not None and pose_is_measured:
@@ -457,7 +414,6 @@ class MotionProcessor:
             scene_speed, fg_fraction, effective_persist,
             isolation_radius_px=isolation_radius_px,
             live_fps=live_fps,
-            wf_threshold=cfg.WF_THRESHOLD_M,
             min_confidence=min_conf,
         )
         self._prev_gray = gray

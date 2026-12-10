@@ -51,6 +51,7 @@ logger = logging.getLogger("TAE.MotionWorker")
 
 # ── TAE-side tunables (not in MotionConfig — specific to the streaming harness)
 POLL_INTERVAL_S = 1.0   # seconds between segment-dir polls
+SEGMENT_IDLE_S = 8.0          # last segment counts as complete after this long unchanged
 PERSIST_EVERY_N = 30    # write motion_tracks.json + rebuild map every N frames
 MONITOR_MAX_W   = 960   # max width for Monitor panel JPEG
 
@@ -197,6 +198,8 @@ class MotionDetectionWorker:
         segments_dir:   Path,
         get_geo:        Optional[Callable[[], Optional[GeoContext]]] = None,
         analyst         = None,              # kept for API compatibility; unused
+        source_is_file: Optional[Callable[[], bool]] = None,
+        on_segment_done: Optional[Callable[[Path], None]] = None,
     ) -> None:
         if self._running:
             self.stop()
@@ -204,6 +207,8 @@ class MotionDetectionWorker:
         self._paths          = paths
         self._segments_dir   = segments_dir
         self._get_geo       = get_geo
+        self._is_file       = source_is_file
+        self._on_segment_done = on_segment_done
         self._frames_processed = 0
         self._segment_base_ms  = 0
         self._logged_state: dict = {}   # track_id -> (confirmed, wf_status) last logged
@@ -232,6 +237,8 @@ class MotionDetectionWorker:
         """Append one annotated frame to motion_tracks/motion_annotated.mp4."""
         if not getattr(settings, "MOTION_SAVE_VIDEO", True) or self._paths is None:
             return
+        if not self._source_is_file() and not getattr(settings, "MOTION_SAVE_VIDEO_LIVE", False):
+            return                       # a live stream has no end: off unless asked for
         if self._video_writer is None:
             out = Path(self._paths.motion_tracks) / "motion_annotated.mp4"
             h, w = annotated.shape[:2]
@@ -243,6 +250,12 @@ class MotionDetectionWorker:
                 logger.info("MotionWorker: writing annotated video %s", out)
         if self._video_writer:
             self._video_writer.write(annotated)
+
+    def _source_is_file(self) -> bool:
+        try:
+            return bool(self._is_file()) if self._is_file else True
+        except Exception:
+            return True
 
     def stop(self) -> None:
         self._running = False
@@ -276,10 +289,13 @@ class MotionDetectionWorker:
                 continue
 
             segs = sorted(self._segments_dir.glob("*.mp4"))
-            if len(segs) < 2:
-                continue  # need ≥ 2 to know the first is complete
+            # A segment is complete when a newer one exists, or when it has not
+            # changed for a segment's length (the last one of a file).
+            ready = segs[:-1]
+            if segs and time.time() - segs[-1].stat().st_mtime > SEGMENT_IDLE_S:
+                ready = segs
 
-            for seg_path in segs[:-1]:
+            for seg_path in ready:
                 if seg_path.name in processed_segments:
                     continue
                 try:
@@ -288,6 +304,8 @@ class MotionDetectionWorker:
                     logger.error("MotionWorker segment error %s: %s",
                                  seg_path.name, exc, exc_info=True)
                 processed_segments.add(seg_path.name)
+                if self._on_segment_done:
+                    self._on_segment_done(seg_path)       # the stream deletes it when all readers are done
                 # Persist after every segment so short videos don't lose tracks
                 self._persist_and_rebuild()
 

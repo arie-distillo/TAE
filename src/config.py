@@ -178,6 +178,8 @@ class Settings(BaseSettings):
     MOTION_POSE_JITTER_POS_M: float = 0.1     # frame-to-frame GPS position error
     MOTION_SHOW_UNVERIFIED:  bool  = False    # map tracks that could not be tested (no telemetry)
     MOTION_SAVE_VIDEO:       bool  = True     # write the annotated motion video (motion_tracks/motion_annotated.mp4)
+    MOTION_SAVE_VIDEO_LIVE:  bool  = False    # also for live (non-file) streams, which have no end
+    STREAM_ANCHOR_ALT_M:     float = 80.0     # assumed altitude of the fixed anchor pose (streams without telemetry)
     # ── Differencing gap (slow or uniform targets give only a sliver at one frame) ──
     MOTION_DIFF_GAP_MAX_S:   float = 0.5      # longest gap; 0 = always one frame (old behaviour)
     MOTION_DIFF_MIN_PX:      float = 3.0      # gap chosen so a MOTION_MIN_TARGET_SPEED_MS target moves this far

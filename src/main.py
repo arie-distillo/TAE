@@ -1143,6 +1143,9 @@ async def stream_start(request: Request):
         mid = _state.get("mission_id")
         m   = mission_mgr.get(mid) if mid else None
 
+        motion_on = bool(m and "motion_detection" in (m.allowed_intents or []))
+        if motion_on:
+            stream_mgr.add_segment_consumer("motion")   # keep segments until motion has read them
         stream_mgr.start(url, lat, lon, hls_dir, frames_dir, segments_dir=segments_dir)
 
         # Start motion worker AFTER stream_mgr so _source_telem is populated
@@ -1153,6 +1156,8 @@ async def stream_start(request: Request):
                 paths          = paths,
                 segments_dir   = segments_dir,
                 get_geo        = lambda: stream_mgr.geo_context,
+                source_is_file = lambda: stream_mgr.is_file_source,
+                on_segment_done = lambda seg: stream_mgr.segment_done("motion", seg),
                 analyst        = analyst,
             )
         else:

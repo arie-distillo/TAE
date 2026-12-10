@@ -64,13 +64,36 @@ class StreamManager:
         self._segments_dir: Path | None = None
         self._telemetry_enabled  = False
         self._source_telem: list = []
-        self.geo_context = None          # core.georef.GeoContext for the source, if it has telemetry
+        self.geo_context = None          # core.georef.GeoContext: telemetry, or a fixed anchor without it
+        self.is_file_source = False
+        # Video segments are shared: deleted once every registered consumer is done
+        self._seg_consumers: set[str] = set()
+        self._seg_done: dict[str, set[str]] = {}
         # Callbacks
         self._on_frames:      Callable | None = None   # Path A batch callback
         self._on_frame_telem: Callable | None = None   # Path B per-frame callback
         self._on_analyse:     Callable | None = None
 
     # ── public API ────────────────────────────────────────────────────────────
+
+    def add_segment_consumer(self, name: str) -> None:
+        """Register a reader of the video segments (e.g. "motion") before start():
+        a segment is deleted only after every consumer called segment_done()."""
+        with self._lock:
+            self._seg_consumers.add(name)
+
+    def segment_done(self, consumer: str, seg: Path) -> None:
+        with self._lock:
+            done = self._seg_done.setdefault(seg.name, set())
+            done.add(consumer)
+            ready = done >= self._seg_consumers
+            if ready:
+                self._seg_done.pop(seg.name, None)
+        if ready:
+            try:
+                seg.unlink()
+            except OSError:
+                pass
 
     def init(
         self,
@@ -119,6 +142,12 @@ class StreamManager:
 
         hls_dir.mkdir(parents=True, exist_ok=True)
         frames_dir.mkdir(parents=True, exist_ok=True)
+        for d in {segments_dir, hls_dir.parent / "live_segments"} - {None}:
+            for old in Path(d).glob("seg_*.mp4"):      # leftovers of an earlier stream
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
 
         # ── Georeferencing context (drongo): SRT sidecar first, then embedded ──
         self.geo_context = None
@@ -128,11 +157,24 @@ class StreamManager:
                 self.geo_context = GeoContext.from_video(Path(url))
             except Exception as exc:
                 logger.warning("GeoContext for %s failed: %s", url, exc)
+        if self.geo_context is None and lat is not None and lon is not None:
+            # No telemetry (live RTSP, or a file without it): an assumed fixed pose
+            # at the operator's anchor. Positions are for display only; the motion
+            # worker marks its tracks 'unverifiable' (camera motion unknown).
+            from core.georef import GeoContext
+            from config import settings as _s
+            self.geo_context = GeoContext.fixed_anchor(
+                float(lat), float(lon), float(getattr(_s, "STREAM_ANCHOR_ALT_M", 80.0)))
+            logger.info("GeoContext: fixed anchor (%.6f, %.6f), no telemetry", lat, lon)
+        self.is_file_source = Path(url).is_file()
 
         # ── Probe for embedded djmd telemetry ─────────────────────────────────
         djmd_idx = self._detect_djmd(url)
         with self._lock:
             self._telemetry_enabled = djmd_idx is not None
+            self._seg_done = {}
+            if djmd_idx is not None:
+                self._seg_consumers.add("telemetry")      # the per-frame telemetry loop below
 
         if djmd_idx is not None:
             seg_dir = segments_dir or (hls_dir.parent / "live_segments")
@@ -194,6 +236,17 @@ class StreamManager:
                 "-q:v", "3", "-update", "0",
                 str(frame_pat),
             ]
+            if segments_dir is not None:
+                # video segments for the motion worker too (it reads segments only)
+                segments_dir.mkdir(parents=True, exist_ok=True)
+                cmd += [
+                    "-map", "0:v:0",
+                    "-c:v", "copy",
+                    "-f", "segment",
+                    "-segment_time",   str(SEGMENT_DURATION_S),
+                    "-segment_format", "mp4",
+                    str(segments_dir / "seg_%05d.mp4"),
+                ]
         else:
             # Path B: video-only MP4 segments (djmd parsed separately above)
             cmd += [
@@ -248,6 +301,7 @@ class StreamManager:
             self._running  = False
             self._stopping = False
             self._proc     = None
+            self._seg_consumers = set()       # registered again for the next start
 
         logger.info("Stream stopped.")
 
@@ -397,10 +451,7 @@ class StreamManager:
             for seg in complete:
                 self._process_one_segment(seg, frames_dir, video_sampler)
                 processed.add(seg.name)
-                try:
-                    seg.unlink()
-                except Exception:
-                    pass
+                self.segment_done("telemetry", seg)
 
             if stopping:
                 break

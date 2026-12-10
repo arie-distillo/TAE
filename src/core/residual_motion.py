@@ -37,7 +37,8 @@ _LK_CRIT = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 30, 0.01)
 
 class ResidualMotion:
     def __init__(self, gap_max: int = 4, parallax_max_px: float = 3.0, kappa: float = 0.1,
-                 win: int = 15, levels: int = 3, floor_min_px: float = 0.05) -> None:
+                 win: int = 15, levels: int = 3, floor_min_px: float = 0.05,
+                 floor_every: int = 5) -> None:
         self.gap_max = gap_max
         self.parallax_max_px = parallax_max_px
         self.kappa = kappa
@@ -45,11 +46,13 @@ class ResidualMotion:
         self.levels = levels
         self.floor_min_px = floor_min_px
         self._frames: deque = deque(maxlen=gap_max + 1)          # (gray uint8, FrameGeometry)
-        self._floor: dict[int, float] = {}
+        self._floor: dict[int, tuple[int, float]] = {}   # gap -> (frame number, value)
+        self.floor_every = max(1, int(floor_every))
+        self._n = 0
         self._H: dict[int, np.ndarray] = {}
 
     def reset(self) -> None:
-        self._frames.clear(); self._floor.clear(); self._H.clear()
+        self._frames.clear(); self._floor.clear(); self._H.clear(); self._n = 0
 
     def push(self, gray: np.ndarray, geom: Optional[FrameGeometry]) -> None:
         """Add the current frame (detection resolution, with its refined geometry)."""
@@ -57,7 +60,7 @@ class ResidualMotion:
             self.reset()
             return
         self._frames.append((gray, geom))
-        self._floor.clear(); self._H.clear()
+        self._H.clear(); self._n += 1
 
     # ---- helpers
     def _pair(self, gap: int):
@@ -91,9 +94,11 @@ class ResidualMotion:
         return r[:, 0] * e[:, 1] - r[:, 1] * e[:, 0]
 
     def floor(self, gap: int) -> float:
-        """Robust across-line spread of static ground for this frame pair."""
-        if gap in self._floor:
-            return self._floor[gap]
+        """Robust across-line spread of static ground for this frame pair. It changes
+        slowly (blur, texture, pose quality), so it is re-measured every floor_every
+        frames: the grid LK is the residual test's largest cost at 4K."""
+        if gap in self._floor and self._n - self._floor[gap][0] < self.floor_every:
+            return self._floor[gap][1]
         (prev, g0), (cur, g1), H = self._pair(gap)
         h, w = cur.shape[:2]
         clip = g1.clip_row_px()
@@ -108,7 +113,7 @@ class ResidualMotion:
             if ok.sum() >= 10:
                 a = self._across(u[ok], u1[ok] - u[ok], self._epipole(g0, g1))
                 val = max(self.floor_min_px, 1.4826 * float(np.median(np.abs(a - np.median(a)))))
-        self._floor[gap] = val
+        self._floor[gap] = (self._n, val)
         return val
 
     def _gap_for(self, u: np.ndarray, h_hint_m: float) -> int:

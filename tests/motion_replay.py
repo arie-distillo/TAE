@@ -62,6 +62,8 @@ def cmd_run(a) -> None:
 
     geo = _geo_context(video, a.telemetry)
     cfg = _cfg_from_settings()
+    if a.fps is not None:
+        cfg.PROCESS_FPS = a.fps
     det_scale = cfg.PROCESS_SCALE
     mode = getattr(settings, "MOTION_MODE", "mog2")
     proc = MotionProcessor(cfg)
@@ -84,6 +86,9 @@ def cmd_run(a) -> None:
             break
         frame_h, frame_w = frame.shape[:2]
         ms = int(i * 1000 / fps)                       # as motion_shim: frame index / fps
+        if not proc.wants_frame(ms):                   # MOTION_PROCESS_FPS, as the app
+            i += 1
+            continue
         geom = geo.geometry(ms, frame.shape[1], frame.shape[0]) if geo is not None else None
         before = {t.track_id: t.hit_count for t in proc._tracker._tracks}
         annotated, _ = proc.process_frame(frame=frame, geom=geom, frame_idx=i, frame_ms=ms,
@@ -181,8 +186,10 @@ def cmd_gate(a) -> None:
         lines.append(f"shown movers {n_shown} (max {spec['max_shown']})")
         for name, tgt in spec["targets"].items():
             pos = [p for p in tgt["positions"] if p[0] < summary["frames"]]
+            df = int(gate.get("frame_tolerance", 3))      # frames skipped by MOTION_PROCESS_FPS
             hit = sum(1 for f, x, y in pos
-                      if any(math.hypot(x - u, y - v) <= r for u, v in shown.get(int(f), [])))
+                      if any(math.hypot(x - u, y - v) <= r
+                             for k in range(int(f) - df, int(f) + df + 1) for u, v in shown.get(k, [])))
             frac = hit / len(pos) if pos else 0.0
             ok &= frac >= tgt["min_shown"]
             lines.append(f"{name} shown in {frac:.0%} of its frames (min {tgt['min_shown']:.0%})")
@@ -231,6 +238,7 @@ def main() -> None:
     r.add_argument("--telemetry", choices=["auto", "embedded", "none"], default="auto")
     r.add_argument("--out", required=True); r.add_argument("--max-frames", type=int, default=0)
     r.add_argument("--no-video", action="store_true", help="do not write motion.mp4 (MOTION_SAVE_VIDEO)")
+    r.add_argument("--fps", type=float, default=None, help="override MOTION_PROCESS_FPS (0 = every frame)")
     g = sp.add_parser("gate", help="pass/fail against tests/motion_gate.json")
     g.add_argument("run_dirs", nargs="+", help="run output folders, e.g. output/motion_replay/x/city1-25-40_auto")
     m = sp.add_parser("compare"); m.add_argument("a"); m.add_argument("b")

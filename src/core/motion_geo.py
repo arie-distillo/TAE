@@ -61,6 +61,26 @@ def observe(geom: FrameGeometry, uv_full: np.ndarray, pixel_sigma_px: float,
                        math.sqrt(float(np.trace(cov)) / 2), float(pose_sigma.pos_m))
 
 
+def observe_many(geom: FrameGeometry, uv_full: np.ndarray, pixel_sigma_px: float,
+                 pose_sigma: PoseSigma) -> list[Optional[Observation]]:
+    """observe() for N pixels at once (one covariance propagation for all)."""
+    uv = np.asarray(uv_full, float).reshape(-1, 2)
+    if not len(uv):
+        return []
+    d = geom.rays_world(uv)
+    angular = PoseSigma(yaw_deg=pose_sigma.yaw_deg, pitch_deg=pose_sigma.pitch_deg,
+                        roll_deg=pose_sigma.roll_deg)
+    cov = geom.en_covariance(uv, 0.0, pixel_sigma_px=pixel_sigma_px, pose_sigma=angular)
+    t, C, lim = float(geom.pose.t_ms), geom.camera_enu_m, -math.sin(math.radians(1.0))
+    out: list[Optional[Observation]] = []
+    for di, ci in zip(d, cov):
+        if di[2] >= lim or not np.all(np.isfinite(ci)):
+            out.append(None)
+        else:
+            out.append(Observation(t, C, di, math.sqrt(float(np.trace(ci)) / 2), float(pose_sigma.pos_m)))
+    return out
+
+
 def h_range(cfg) -> tuple[float, float]:
     lo = getattr(cfg, "WF_H_MIN_M", None)
     hi = getattr(cfg, "WF_H_MAX_M", None)

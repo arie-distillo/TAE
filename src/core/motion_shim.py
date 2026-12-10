@@ -98,6 +98,7 @@ def _cfg_from_settings() -> types.SimpleNamespace:
     cfg.VEGETATION_GATE    = getattr(s, "MOTION_VEGETATION_GATE",     True)
     cfg.VEGETATION_EXG     = getattr(s, "MOTION_VEGETATION_EXG",      0.08)
     cfg.VEGETATION_MAX_FRAC = getattr(s, "MOTION_VEGETATION_MAX_FRAC", 0.8)
+    cfg.PROCESS_FPS        = getattr(s, "MOTION_PROCESS_FPS",          0.0)
     cfg.RESIDUAL_TEST      = getattr(s, "MOTION_RESIDUAL_TEST",       True)
     cfg.RES_GAP_MAX        = getattr(s, "MOTION_RES_GAP_MAX",            4)
     cfg.RES_PARALLAX_MAX_PX = getattr(s, "MOTION_RES_PARALLAX_MAX_PX", 3.0)
@@ -357,6 +358,9 @@ class MotionDetectionWorker:
             video_abs_ms = self._segment_base_ms + int(
                 frame_local_idx * 1000 / src_fps
             )
+            if not self._processor.wants_frame(video_abs_ms):    # MOTION_PROCESS_FPS
+                frame_local_idx += 1
+                continue
             h_px, w_px = frame_bgr.shape[:2]
             geom = geo.geometry(video_abs_ms, w_px, h_px) if geo is not None else None
 

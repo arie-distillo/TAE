@@ -338,16 +338,20 @@ class MotionProcessor:
                                    yaw_deg=getattr(cfg, "POSE_JITTER_DEG", 0.01),
                                    pitch_deg=getattr(cfg, "POSE_JITTER_DEG", 0.01),
                                    roll_deg=getattr(cfg, "POSE_JITTER_DEG", 0.01))
-            for track in tracks:
-                if len(track.geo_history) + track.off_ground >= track.hit_count:
-                    continue                                   # one observation per hit
-                uv = np.array([[track.cx * det_to_full, track.cy * det_to_full]])
-                lat_g, lon_g = geom.pixel_to_lat_lon(uv)[0]
+            todo = [t for t in tracks                          # one observation per hit
+                    if len(t.geo_history) + t.off_ground < t.hit_count]
+            uv_all = np.array([[t.cx * det_to_full, t.cy * det_to_full] for t in todo]).reshape(-1, 2)
+            ll_all = geom.pixel_to_lat_lon(uv_all) if len(todo) else np.zeros((0, 2))
+            rng_all = (geom.ground_range_m(uv_all) if max_range_m > 0 and len(todo)
+                       else np.zeros(len(todo)))
+            keep = []
+            for i, track in enumerate(todo):
+                lat_g, lon_g = ll_all[i]
                 if not (math.isfinite(lat_g) and math.isfinite(lon_g)):
                     self._obs_off_ground += 1                  # at or above the horizon
                     track.off_ground += 1
                     continue
-                if max_range_m > 0 and float(geom.ground_range_m(uv)[0]) > max_range_m:
+                if max_range_m > 0 and float(rng_all[i]) > max_range_m:
                     if not track.suppressed:
                         track.suppressed = True
                         track.suppressed_by = "range"
@@ -355,9 +359,11 @@ class MotionProcessor:
                     continue
                 track.geo_history.append((float(lat_g), float(lon_g)))
                 track.camera_history.append((float(cam_lat), float(cam_lon), float(C[2])))
-                o = motion_geo.observe(geom, uv[0], getattr(cfg, "CENTROID_SIGMA_PX", 2.0), pose_sigma)
+                keep.append(i)
+            obs = motion_geo.observe_many(geom, uv_all[keep], getattr(cfg, "CENTROID_SIGMA_PX", 2.0), pose_sigma)
+            for i, o in zip(keep, obs):
                 if o is not None:
-                    track.obs.append(o)
+                    todo[i].obs.append(o)
 
         # ── World-fixed test: chi-square fixed point on camera rays (core/motion_geo.py) ──
         for track in tracks:
@@ -424,6 +430,19 @@ class MotionProcessor:
         self._last_ms = frame_ms
         self.last_geom = geom                  # full-resolution geometry used for this frame
         return annotated, tracks
+
+    def wants_frame(self, frame_ms: int) -> bool:
+        """Frame-rate limit (PROCESS_FPS, 0 = every frame): True when this frame should
+        be processed. Callers skip the others; all timing inside the worker follows
+        frame_ms, so the tests keep their meaning in seconds."""
+        fps = float(getattr(self._cfg, "PROCESS_FPS", 0) or 0)
+        if fps <= 0:
+            return True
+        last = getattr(self, "_last_wanted_ms", None)
+        if last is not None and 0 <= frame_ms - last < 1000.0 / fps - 1.0:
+            return False
+        self._last_wanted_ms = frame_ms
+        return True
 
     def _diff_gap(self, gsd_m: float) -> int:
         """Frames to difference over: enough for a target at the minimum speed to move

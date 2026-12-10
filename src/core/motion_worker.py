@@ -34,7 +34,7 @@ from core.motion import (
     VLM_SNAPSHOT_INTERVAL, VLM_SNAP_LONG_EDGE, MATCH_DIST_PX_FALLBACK,
     estimate_homography, warp_frame,
     foreground_mog2, foreground_diff, foreground_flow,
-    detect_blobs, apply_isolation_gate,
+    detect_blobs, apply_isolation_gate, clean_mask,
     world_fixed_variance_test, _wf_update_confidence,
     MotionTrack, MotionTracker,
     annotate, DEFAULT_MIN_CONFIDENCE,
@@ -264,19 +264,20 @@ class MotionProcessor:
                     self._mog2 = cv2.createBackgroundSubtractorMOG2(
                         history=MOG2_HISTORY, varThreshold=MOG2_VAR_THRESHOLD,
                         detectShadows=False)
-                if gap_diff is not None:
-                    # a plain threshold: MOG2 on the gap difference learns a target that
-                    # stays at one image position (a followed car) and leaves only speckle
-                    fg_mask = self._threshold_diff(gap_diff)
-                else:
-                    fg_mask = foreground_mog2(self._mog2, warped_prev, gray)
+                fg_mask = foreground_mog2(self._mog2, warped_prev, gray)
             elif mode == "flow":
                 fg_mask = foreground_flow(self._prev_gray, gray, H=H if warp_ok else None,
                                           threshold_px=flow_threshold_px)
-            elif gap_diff is not None:
-                fg_mask = self._threshold_diff(gap_diff)
             else:
                 fg_mask = foreground_diff(warped_prev, gray)
+            if gap_diff is not None and fg_mask is not None:
+                # Only near candidates: the one-frame mask or a live track (confirmed or
+                # not) marks where something may move; there the gap difference fills in
+                # a slow, uniform target. Elsewhere it would add the parallax of every
+                # tall structure over the longer baseline. Thresholded, not MOG2: MOG2
+                # learns a target that stays at one image position (a followed car).
+                fg_mask = cv2.bitwise_or(fg_mask, cv2.bitwise_and(
+                    self._threshold_diff(gap_diff), self._candidate_roi(fg_mask, gsd_m)))
 
         speed_excess      = max(0.0, scene_speed - cfg.MAX_SCENE_SPEED)
         extra_persist     = min(int(speed_excess / cfg.PERSIST_SPEED_STEP), MAX_EXTRA_PERSIST)
@@ -294,7 +295,7 @@ class MotionProcessor:
             blobs = self._size_gate(blobs, geom_det, gsd_m)
             if getattr(cfg, "VEGETATION_GATE", True) and blobs:
                 n_before = len(blobs)
-                blobs = self._vegetation_gate(blobs, detect)
+                blobs = self._vegetation_gate(blobs, detect, clean_mask(fg_mask, ksize=morph_k))
                 self._vegetation_filtered += n_before - len(blobs)
             self._raw_blobs += n_raw
             if isolation_radius_px > 0:
@@ -485,25 +486,41 @@ class MotionProcessor:
         k = int(math.ceil(float(getattr(cfg, "DIFF_MIN_PX", 3.0)) * gsd_m / max(v, 1e-6)))
         return max(1, min(k, gap_max))
 
-    def _vegetation_gate(self, blobs: list[dict], bgr: np.ndarray) -> list[dict]:
-        """Drop blobs on vegetation: excess-green chromaticity (2G-R-B)/(R+G+B) above
-        VEGETATION_EXG on more than VEGETATION_MAX_FRAC of the blob's box. From a low
-        drone, leaves in the wind and tall crowns (strong parallax, sliding outlines)
-        are the main source of false movers; a vehicle on a road beside them is not
-        green. Colour only: it does nothing on thermal or grey video."""
+    def _candidate_roi(self, mask: np.ndarray, gsd_m: float) -> np.ndarray:
+        """Where the gap difference may add foreground: the one-frame mask and the
+        boxes of live tracks, grown by about one target length."""
+        pad = int(np.clip(float(getattr(self._cfg, "DIFF_OBJECT_M", 4.0)) / max(gsd_m, 1e-6), 3, 80))
+        k = cv2.getStructuringElement(cv2.MORPH_RECT, (2 * pad + 1, 2 * pad + 1))
+        roi = cv2.dilate(cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8)), k)
+        h, w = mask.shape
+        for t in self._tracker._tracks:
+            if t.alive:
+                x, y, bw, bh = (int(v) for v in t.bbox)
+                cv2.rectangle(roi, (max(0, x - pad), max(0, y - pad)),
+                              (min(w - 1, x + bw + pad), min(h - 1, y + bh + pad)), 255, -1)
+        return roi
+
+    def _vegetation_gate(self, blobs: list[dict], bgr: np.ndarray, mask: np.ndarray) -> list[dict]:
+        """Drop blobs that are leaves: more than VEGETATION_MAX_FRAC of the blob's own
+        foreground pixels are green in the current frame (G above both R and B by 5%,
+        excess-green chromaticity above VEGETATION_EXG). Judged on the foreground
+        pixels, not the box: a bird over trees or a car on grass still shows its own
+        non-green pixels, and yellow (R ~ G) is not green. Colour video only."""
         if bgr.ndim != 3:
             return blobs
         exg_min = float(getattr(self._cfg, "VEGETATION_EXG", 0.08))
-        frac_max = float(getattr(self._cfg, "VEGETATION_MAX_FRAC", 0.5))
+        frac_max = float(getattr(self._cfg, "VEGETATION_MAX_FRAC", 0.8))
         out = []
         for b in blobs:
             x, y, w, h = (int(v) for v in b["bbox"])
             p = bgr[max(0, y):y + max(1, h), max(0, x):x + max(1, w)].astype(np.float32)
-            if p.size == 0:
+            m = mask[max(0, y):y + max(1, h), max(0, x):x + max(1, w)] > 0
+            if p.size == 0 or not m.any():
                 out.append(b)
                 continue
-            exg = (2 * p[..., 1] - p[..., 0] - p[..., 2]) / (p.sum(axis=2) + 1e-3)
-            if float((exg > exg_min).mean()) <= frac_max:
+            B, G, R = p[..., 0][m], p[..., 1][m], p[..., 2][m]
+            green = (G > 1.05 * R) & (G > 1.05 * B) & ((2 * G - R - B) / (B + G + R + 1e-3) > exg_min)
+            if float(green.mean()) <= frac_max:
                 out.append(b)
         return out
 

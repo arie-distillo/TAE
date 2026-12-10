@@ -194,14 +194,14 @@ class Settings(BaseSettings):
     MOTION_DIFF_MIN_PX:      float = 3.0      # gap chosen so a MOTION_MIN_TARGET_SPEED_MS target moves this far
     MOTION_DIFF_DOUBLE:      bool  = True     # min of the gap-k and gap-2k differences: removes the ghost
     MOTION_DIFF_OBJECT_M:    float = 4.0      # typical target length (a car)
-    MOTION_DIFF_LARGE_OBJECT_PX: float = 12.0 # longer gap only when that target spans at least this many detection px
+    MOTION_DIFF_LARGE_OBJECT_PX: float = 24.0 # longer gap only when that target spans at least this many detection px (close range)
     MOTION_DIFF_THRESHOLD:   int   = 25       # grey levels; gap differences are thresholded, not fed to MOG2
     MOTION_DIFF_NOISE_K:     float = 4.0      # threshold raised to median + K robust sigma of the difference
     MOTION_BLOB_MERGE_M:     float = 1.5      # join blobs closer than this (pieces of one object); 0 = off
     # ── Vegetation gate: leaves in the wind and tall crowns near a low drone ──
-    MOTION_VEGETATION_GATE:  bool  = True     # drop blobs whose box is mostly green (colour video only)
+    MOTION_VEGETATION_GATE:  bool  = True     # drop blobs whose foreground pixels are mostly green (colour video only)
     MOTION_VEGETATION_EXG:   float = 0.08     # excess-green chromaticity (2G-R-B)/(R+G+B) counted as vegetation
-    MOTION_VEGETATION_MAX_FRAC: float = 0.5   # blob dropped above this vegetation share of its box
+    MOTION_VEGETATION_MAX_FRAC: float = 0.8   # blob dropped above this green share of its foreground pixels
     # ── Residual-motion test (plane + parallax, core/residual_motion.py) ──────
     MOTION_RESIDUAL_TEST:    bool  = True     # second test after the fixed-point test: can make movers static
     MOTION_RES_GAP_MAX:      int   = 4        # longest frame gap for the residual-motion measurement

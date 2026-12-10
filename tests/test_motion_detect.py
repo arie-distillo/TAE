@@ -27,23 +27,29 @@ def test_merge_blobs_joins_pieces_of_one_object():
 def _proc(**cfg):
     base = dict(PERSIST_FRAMES=16, VEGETATION_EXG=0.08, VEGETATION_MAX_FRAC=0.5,
                 DIFF_GAP_MAX_S=0.5, DIFF_MIN_PX=3.0, MIN_TARGET_SPEED_MS=1.0, DIFF_DOUBLE=True,
-                DIFF_OBJECT_M=4.0, DIFF_LARGE_OBJECT_PX=12.0, DIFF_THRESHOLD=25, DIFF_NOISE_K=4.0,
+                DIFF_OBJECT_M=4.0, DIFF_LARGE_OBJECT_PX=24.0, DIFF_THRESHOLD=25, DIFF_NOISE_K=4.0,
                 RESIDUAL_TEST=False, ATTITUDE_REFINE=False)
     base.update(cfg)
     return motion_worker.MotionProcessor(types.SimpleNamespace(**base))
 
 
 def test_vegetation_gate():
-    img = np.full((100, 200, 3), 120, np.uint8)
-    img[:, :100] = (40, 140, 50)                    # BGR: green foliage on the left
-    p = _proc()
-    kept = p._vegetation_gate([_blob(20, 20, 10, 10), _blob(150, 20, 10, 10)], img)
-    assert [b["cx"] for b in kept] == [155.0]
+    img = np.full((100, 300, 3), 120, np.uint8)
+    img[:, :200] = (40, 140, 50)                    # BGR: green foliage on the left two thirds
+    img[20:30, 120:126] = (30, 200, 220)            # a yellow toy car on the grass (R ~ G: not green)
+    mask = np.zeros((100, 300), np.uint8)
+    mask[20:30, 20:30] = 255                        # leaves
+    mask[20:30, 120:130] = 255                      # car (6 px) plus the grass it uncovered (4 px)
+    mask[20:30, 250:260] = 255                      # something on the road
+    p = _proc(VEGETATION_MAX_FRAC=0.8)
+    kept = p._vegetation_gate([_blob(20, 20, 10, 10), _blob(120, 20, 10, 10), _blob(250, 20, 10, 10)], img, mask)
+    assert [b["cx"] for b in kept] == [125.0, 255.0]
 
 
 def test_gap_only_for_large_targets():
     p = _proc()
     assert p._diff_gap(0.12) == 11                  # 4 m car = 33 px: 3 px at 1 m/s needs 0.36 s
+    assert p._diff_gap(0.3) == 1                    # car = 13 px: one frame (city)
     assert p._diff_gap(1.4) == 1                    # car = 3 px: one frame is enough
     assert p._diff_gap(0.0) == 1
 

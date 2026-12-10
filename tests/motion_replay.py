@@ -18,6 +18,7 @@ Run from the TAE root:
 
 Outputs per run (<out>/<clip>_<telemetry>/):
     summary.json        counts by status, stats(), timing, versions
+    motion.mp4          annotated video, as the Monitor panel shows it (MOTION_SAVE_VIDEO)
     motion_tracks.json  every confirmed track (all statuses), _track_to_dict format
     fixtures.json       per-track observation histories for WF replay (step 1 gate)
 """
@@ -70,6 +71,7 @@ def cmd_run(a) -> None:
         raise SystemExit(f"cannot open {video}")
     fps = cap.get(cv2.CAP_PROP_FPS) or 10.0
     n_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    writer = None                       # annotated video
     hits: dict[int, list] = {}          # track_id -> [(frame_idx, ms, cx, cy)]
     poses: list = []                    # per frame: the pose the worker used (after refinement)
     t0 = time.time()
@@ -84,9 +86,14 @@ def cmd_run(a) -> None:
         ms = int(i * 1000 / fps)                       # as motion_shim: frame index / fps
         geom = geo.geometry(ms, frame.shape[1], frame.shape[0]) if geo is not None else None
         before = {t.track_id: t.hit_count for t in proc._tracker._tracks}
-        proc.process_frame(frame=frame, geom=geom, frame_idx=i, frame_ms=ms,
+        annotated, _ = proc.process_frame(frame=frame, geom=geom, frame_idx=i, frame_ms=ms,
                            det_scale=det_scale, mode=mode,
                            pose_is_measured=geo is not None and geo.pose_is_measured)
+        if getattr(settings, "MOTION_SAVE_VIDEO", True) and not a.no_video:
+            if writer is None:
+                hh, ww = annotated.shape[:2]
+                writer = cv2.VideoWriter(str(out / "motion.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), fps, (ww, hh))
+            writer.write(annotated)
         g = proc.last_geom
         poses.append(None if g is None else [i, ms, g.pose.gimbal_yaw_deg, g.pose.gimbal_pitch_deg,
                                              g.pose.gimbal_roll_deg, *[float(x) for x in g.camera_enu_m]])
@@ -98,6 +105,8 @@ def cmd_run(a) -> None:
             el = time.time() - t0
             print(f"  frame {i}/{n_total}  {el / i:.2f} s/frame", flush=True)
     cap.release()
+    if writer is not None:
+        writer.release()
     elapsed = time.time() - t0
 
     tracks = proc.all_tracks_ever()
@@ -217,6 +226,7 @@ def main() -> None:
     r = sp.add_parser("run"); r.add_argument("--video", required=True)
     r.add_argument("--telemetry", choices=["auto", "embedded", "none"], default="auto")
     r.add_argument("--out", required=True); r.add_argument("--max-frames", type=int, default=0)
+    r.add_argument("--no-video", action="store_true", help="do not write motion.mp4 (MOTION_SAVE_VIDEO)")
     c = sp.add_parser("check"); c.add_argument("run_dir")
     m = sp.add_parser("compare"); m.add_argument("a"); m.add_argument("b")
     a = ap.parse_args()

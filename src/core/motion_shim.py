@@ -168,6 +168,7 @@ class MotionDetectionWorker:
         # det_scale and mode stored so _process_segment can pass them through
         self._det_scale: float = 0.5
         self._mode:      str   = "mog2"
+        self._video_writer = None
 
     # ── Public interface (unchanged from old MotionDetectionWorker) ───────────
 
@@ -191,6 +192,7 @@ class MotionDetectionWorker:
         cfg = _cfg_from_settings()
         self._det_scale = cfg.PROCESS_SCALE   # detect == annotate scale in streaming
         self._mode      = getattr(settings, "MOTION_MODE", "mog2")
+        self._video_writer = None             # annotated video (MOTION_SAVE_VIDEO), opened on the first frame
 
         self._processor = MotionProcessor(cfg)
 
@@ -207,6 +209,22 @@ class MotionDetectionWorker:
         self._thread.start()
         logger.info("MotionDetectionWorker started (segments_dir=%s)", segments_dir)
 
+    def _write_video(self, annotated, fps: float) -> None:
+        """Append one annotated frame to motion_tracks/motion_annotated.mp4."""
+        if not getattr(settings, "MOTION_SAVE_VIDEO", True) or self._paths is None:
+            return
+        if self._video_writer is None:
+            out = Path(self._paths.motion_tracks) / "motion_annotated.mp4"
+            h, w = annotated.shape[:2]
+            self._video_writer = cv2.VideoWriter(str(out), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+            if not self._video_writer.isOpened():
+                logger.warning("MotionWorker: cannot write %s", out)
+                self._video_writer = False
+            else:
+                logger.info("MotionWorker: writing annotated video %s", out)
+        if self._video_writer:
+            self._video_writer.write(annotated)
+
     def stop(self) -> None:
         self._running = False
         if self._thread and self._thread.is_alive():
@@ -215,6 +233,9 @@ class MotionDetectionWorker:
         # Final save before clearing — captures any tracks not yet persisted
         if self._frames_processed > 0:
             self._persist_and_rebuild()
+        if self._video_writer:
+            self._video_writer.release()
+        self._video_writer = None
         _state["motion_enabled"] = False
         logger.info(
             "MotionDetectionWorker stopped (%d frames processed)",
@@ -335,6 +356,7 @@ class MotionDetectionWorker:
                     t.track_id: _track_to_dict(t) for t in all_tracks
                 }
                 _state["motion_last_frame"]  = self._encode_monitor(annotated)
+                self._write_video(annotated, src_fps)
                 self._frames_processed      += 1
                 _state["motion_frame_count"] = self._frames_processed
 

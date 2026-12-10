@@ -188,6 +188,7 @@ class Settings(BaseSettings):
     MOTION_POSE_JITTER_DEG:  float = 0.01     # angle error after image refinement (0.2 px at 4K)
     MOTION_POSE_JITTER_POS_M: float = 0.1     # frame-to-frame GPS position error
     MOTION_SHOW_UNVERIFIED:  bool  = False    # map tracks that could not be tested (no telemetry)
+    MOTION_SAVE_VIDEO:       bool  = True     # write the annotated motion video (motion_tracks/motion_annotated.mp4)
     MOTION_MIN_BLOB_AREA_PX: float = 10.0  # smallest blob (px at half-resolution 4K) taken as a detection;
     #                                        below it MOG2 output is mostly pixel noise. 10 px matches the
     #                                        effective floor of the pre-drongo code on 4K footage.

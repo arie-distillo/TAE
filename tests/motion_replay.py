@@ -9,7 +9,7 @@ gate run for the drongo migration, on Linux and Windows alike.
 Run from the TAE root:
 
     python tests/motion_replay.py run --video input/city1-25-40.mov --telemetry auto --out output/motion_replay/<platform>
-    python tests/motion_replay.py check output/motion_replay/<platform>/city1-25-40_app
+    python tests/motion_replay.py gate output/motion_replay/<platform>/*_auto   (pass/fail, tests/motion_gate.json)
     python tests/motion_replay.py compare output/motion_replay/linux/city1-25-40_app output/motion_replay/windows/city1-25-40_app
 
 --telemetry auto     : drongo's readers, SRT sidecar first, then embedded (what the app uses)
@@ -155,38 +155,41 @@ def cmd_run(a) -> None:
     print("written:", out)
 
 
-def _replay_status(trk: dict, thr: float) -> tuple[str, float]:
-    """Re-run the worker's WF schedule on the saved histories."""
-    from types import SimpleNamespace
-    from core.motion import (WF_MAX_EVALS, WF_MIN_SAMPLES, WF_RETEST_EVERY,
-                             world_fixed_variance_test)
-    geo = [tuple(g) for g in trk["geo_history"]]
-    cam = [tuple(c) for c in trk["camera_history"]]
-    sticky_n = WF_MIN_SAMPLES + (WF_MAX_EVALS - 1) * WF_RETEST_EVERY
-    status, last_n, var = "pending", -1, -1.0
-    for n in range(WF_MIN_SAMPLES, len(geo) + 1):
-        if status == "world_fixed" and last_n >= sticky_n:
-            break
-        if not (n == WF_MIN_SAMPLES or (n - WF_MIN_SAMPLES) % WF_RETEST_EVERY == 0):
+def cmd_gate(a) -> None:
+    """Pass/fail against tests/motion_gate.json: the listed targets are shown as
+    movers in enough of their frames, and the number of shown movers is capped."""
+    gate = json.loads((Path(__file__).with_name("motion_gate.json")).read_text(encoding="utf-8"))
+    r = float(gate["radius_px"])
+    failed = 0
+    for run_dir in a.run_dirs:
+        d = Path(run_dir)
+        summary = json.loads((d / "summary.json").read_text(encoding="utf-8"))
+        clip = Path(summary["video"]).stem
+        spec = gate["clips"].get(clip)
+        if spec is None:
+            print(f"{clip}: no gate entry, skipped")
             continue
-        t = SimpleNamespace(geo_history=geo[:n], camera_history=cam[:n], cam_baseline_m=0.0)
-        var, _ = world_fixed_variance_test(t)
-        last_n = n
-        status = "world_fixed" if var < thr else "clear"
-    return status, var
-
-
-def cmd_check(a) -> None:
-    fx = json.loads((Path(a.run_dir) / "fixtures.json").read_text(encoding="utf-8"))
-    bad = []
-    for trk in fx["tracks"]:
-        st, var = _replay_status(trk, fx["wf_threshold_m"])
-        if st != trk["wf_status"]:
-            bad.append((trk["track_id"], trk["wf_status"], st, round(var, 3)))
-    print(f"{len(fx['tracks'])} tracks replayed, {len(bad)} mismatches")
-    for b in bad[:20]:
-        print("  T%d live=%s replay=%s var=%s" % b)
-    sys.exit(1 if bad else 0)
+        tracks = json.loads((d / "fixtures.json").read_text(encoding="utf-8"))["tracks"]
+        shown = {}
+        for t in tracks:
+            if t["wf_status"] == "clear":
+                for q in t["hits"]:
+                    shown.setdefault(int(q[0]), []).append((q[2], q[3]))
+        lines, ok = [], True
+        n_shown = summary["shown_on_map"]
+        if n_shown > spec["max_shown"]:
+            ok = False
+        lines.append(f"shown movers {n_shown} (max {spec['max_shown']})")
+        for name, tgt in spec["targets"].items():
+            pos = [p for p in tgt["positions"] if p[0] < summary["frames"]]
+            hit = sum(1 for f, x, y in pos
+                      if any(math.hypot(x - u, y - v) <= r for u, v in shown.get(int(f), [])))
+            frac = hit / len(pos) if pos else 0.0
+            ok &= frac >= tgt["min_shown"]
+            lines.append(f"{name} shown in {frac:.0%} of its frames (min {tgt['min_shown']:.0%})")
+        failed += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {clip}: " + "; ".join(lines))
+    sys.exit(1 if failed else 0)
 
 
 def cmd_compare(a) -> None:
@@ -229,10 +232,11 @@ def main() -> None:
     r.add_argument("--telemetry", choices=["auto", "embedded", "none"], default="auto")
     r.add_argument("--out", required=True); r.add_argument("--max-frames", type=int, default=0)
     r.add_argument("--no-video", action="store_true", help="do not write motion.mp4 (MOTION_SAVE_VIDEO)")
-    c = sp.add_parser("check"); c.add_argument("run_dir")
+    g = sp.add_parser("gate", help="pass/fail against tests/motion_gate.json")
+    g.add_argument("run_dirs", nargs="+", help="run output folders, e.g. output/motion_replay/x/city1-25-40_auto")
     m = sp.add_parser("compare"); m.add_argument("a"); m.add_argument("b")
     a = ap.parse_args()
-    {"run": cmd_run, "check": cmd_check, "compare": cmd_compare}[a.cmd](a)
+    {"run": cmd_run, "gate": cmd_gate, "compare": cmd_compare}[a.cmd](a)
 
 
 if __name__ == "__main__":

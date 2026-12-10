@@ -38,7 +38,7 @@ monsterui==1.0.36
 pydantic-settings
 python-dotenv
 exifread==3.0.0
-drongo-geo>=0.2.0.dev0   # georeferencing; until 0.2 is on PyPI: pip install -e ../drongo
+drongo-geo>=0.2,<0.3    # georeferencing (mistabra-labs/drongo); for drongo development: pip install -e ../drongo
 
 # ── Transformers (VLM support) ────────────────────────────────────────────────
 transformers>=4.45.0

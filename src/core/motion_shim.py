@@ -139,7 +139,7 @@ def _track_to_dict(t) -> dict:
     # conf<0.60 → #ff6600 orange (borderline / FP — needs VLM to confirm)
     conf = t.confidence
     if t.wf_status == "unverifiable":
-        map_color = "#7a7aff"           # shown only with MOTION_SHOW_UNVERIFIED: no telemetry to test it
+        map_color = "#7a7aff"           # unverifiable (no telemetry to test it); hidden with MOTION_SHOW_UNVERIFIED=False
     if conf >= 0.85:
         map_color = "#00cc44"
     elif conf >= 0.60:
@@ -388,7 +388,7 @@ class MotionDetectionWorker:
                 all_tracks = [t for t in self._processor.all_tracks_ever()
                               if t.confirmed and (t.wf_status == "clear" or (
                                   t.wf_status == "unverifiable"
-                                  and getattr(settings, "MOTION_SHOW_UNVERIFIED", False)))]
+                                  and getattr(settings, "MOTION_SHOW_UNVERIFIED", True)))]
                 _state["motion_tracks"] = {
                     t.track_id: _track_to_dict(t) for t in all_tracks
                 }

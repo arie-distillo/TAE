@@ -179,7 +179,7 @@ class Settings(BaseSettings):
     MOTION_CENTROID_SIGMA_PX: float = 2.0     # blob-centre jitter, full-resolution px (to be calibrated)
     MOTION_POSE_JITTER_DEG:  float = 0.01     # angle error after image refinement (0.2 px at 4K)
     MOTION_POSE_JITTER_POS_M: float = 0.1     # frame-to-frame GPS position error
-    MOTION_SHOW_UNVERIFIED:  bool  = False    # map tracks that could not be tested (no telemetry)
+    MOTION_SHOW_UNVERIFIED:  bool  = True     # show tracks that could not be tested (no telemetry), in their own colour
     MOTION_SAVE_VIDEO:       bool  = True     # write the annotated motion video (motion_tracks/motion_annotated.mp4)
     MOTION_SAVE_VIDEO_LIVE:  bool  = False    # also for live (non-file) streams, which have no end
     STREAM_ANCHOR_ALT_M:     float = 80.0     # assumed altitude of the fixed anchor pose (streams without telemetry)

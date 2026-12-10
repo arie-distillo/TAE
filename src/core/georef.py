@@ -38,6 +38,25 @@ def camera_from_settings() -> CameraModel:
     return CameraModel(settings.CAMERA_SENSOR_W_MM, settings.CAMERA_FOCAL_MM, name="settings")
 
 
+def camera_from_sidecar(video: Path) -> Optional[CameraModel]:
+    """<stem>.camera.json next to the video or one folder up:
+    {"sensor_w_mm": .., "focal_mm": ..} (a 35 mm-equivalent pair is fine; only the
+    ratio matters). Used for clips whose picture is cropped or from another camera,
+    where the configured camera would give the wrong field of view."""
+    import json
+    for d in (video.parent, video.parent.parent):
+        f = d / f"{video.stem}.camera.json"
+        if f.is_file():
+            try:
+                j = json.loads(f.read_text(encoding="utf-8"))
+                cam = CameraModel(float(j["sensor_w_mm"]), float(j["focal_mm"]), name=f.name)
+                logger.info("Camera from %s: HFOV %.1f deg", f, cam.hfov_deg)
+                return cam
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                logger.warning("Ignoring camera sidecar %s: %s", f, e)
+    return None
+
+
 class GeoContext:
     """Telemetry track + camera + local frame for one mission or stream."""
 
@@ -60,6 +79,8 @@ class GeoContext:
         if track is None or not len(track):
             logger.warning("No telemetry for %s:\n%s", Path(video).name, "\n".join(diagnostics))
             return None
+        if camera is None:
+            camera = camera_from_sidecar(Path(video))
         ctx = cls(track, camera, source=f"{track.source.value} ({Path(video).name})")
         logger.info("GeoContext: %d samples from %s, camera %s (HFOV %.1f deg)",
                     len(track), ctx.source, ctx.camera.name, ctx.camera.hfov_deg)

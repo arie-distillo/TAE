@@ -19,6 +19,7 @@ from typing import Optional
 
 import cv2
 import numpy as np
+from collections import deque
 from drongo import FrameGeometry, apply_h, relative_homography
 
 from core.attitude import AttitudeRefiner
@@ -53,6 +54,47 @@ def scaled_geometry(geom: FrameGeometry, w: int, h: int) -> FrameGeometry:
                          min_depression_deg=geom.min_depression_deg, max_range_m=geom.max_range_m)
 
 
+def merge_blobs(blobs: list[dict], gap_px: float) -> list[dict]:
+    """Join blobs whose boxes are within gap_px of each other: a slow or uniform
+    object leaves several pieces in the difference (front, back, edges), and each
+    would start its own track."""
+    n = len(blobs)
+    parent = list(range(n))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    box = np.array([b["bbox"] for b in blobs], float)          # x, y, w, h
+    x0, y0, x1, y1 = box[:, 0], box[:, 1], box[:, 0] + box[:, 2], box[:, 1] + box[:, 3]
+    for i in range(n):
+        dx = np.maximum(0, np.maximum(x0[i] - x1, x0 - x1[i]))
+        dy = np.maximum(0, np.maximum(y0[i] - y1, y0 - y1[i]))
+        for j in np.nonzero((dx <= gap_px) & (dy <= gap_px))[0]:
+            if j > i:
+                parent[find(int(j))] = find(i)
+    groups: dict[int, list[int]] = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+    if len(groups) == n:
+        return blobs
+    out = []
+    for idx in groups.values():
+        if len(idx) == 1:
+            out.append(blobs[idx[0]])
+            continue
+        a = np.array([blobs[i]["area"] for i in idx], float)
+        cx = float(np.dot(a, [blobs[i]["cx"] for i in idx]) / a.sum())
+        cy = float(np.dot(a, [blobs[i]["cy"] for i in idx]) / a.sum())
+        bx0, by0 = int(x0[idx].min()), int(y0[idx].min())
+        bx1, by1 = int(x1[idx].max()), int(y1[idx].max())
+        m = dict(blobs[idx[0]])
+        m.update(cx=cx, cy=cy, bbox=(bx0, by0, bx1 - bx0, by1 - by0), area=float(a.sum()))
+        out.append(m)
+    return out
+
+
 class MotionProcessor:
     """
     Stateful per-frame motion detection processor.
@@ -70,6 +112,12 @@ class MotionProcessor:
         self._prev_gray: Optional[np.ndarray] = None
         self._prev_geom_det: Optional[FrameGeometry] = None
         self.last_geom: Optional[FrameGeometry] = None
+        # earlier frames for differencing over a longer gap: (gray, H from the frame before)
+        gap_cap = 2 * int(math.ceil(float(getattr(cfg, "DIFF_GAP_MAX_S", 0.5)) * 30)) + 1
+        self._hist: deque = deque(maxlen=gap_cap)
+        self._last_ms: Optional[int] = None
+        self._dt_s: float = 1 / 30
+        self._gaps: list[int] = []
         # gimbal angles refined from the image (DJI stores them in 0.1 deg steps)
         self._attitude = (AttitudeRefiner(tau_s=getattr(cfg, "ATTITUDE_TAU_S", 5.0))
                           if getattr(cfg, "ATTITUDE_REFINE", True) else None)
@@ -86,6 +134,7 @@ class MotionProcessor:
         self._raw_blobs = 0
         self._gated_blobs = 0
         self._isolation_filtered = 0
+        self._vegetation_filtered = 0
         self._range_suppressed = 0
         self._obs_off_ground = 0
         self._seen_track_ids: set = set()
@@ -100,6 +149,8 @@ class MotionProcessor:
         self._mog2      = None
         self._prev_gray = None
         self._prev_geom_det = None
+        self._hist.clear()
+        self._last_ms = None
         if self._attitude is not None:
             self._attitude.reset()
         if self._residual is not None:
@@ -204,15 +255,26 @@ class MotionProcessor:
                 warped_prev = self._prev_gray
                 self._warp_failures += 1
 
+            # difference over a gap long enough for a slow target to show (None: one frame)
+            gap_diff = (self._gap_difference(gray, H, gsd_m, frame_ms)
+                        if warp_ok and mode in ("mog2", "diff") else None)
+
             if mode == "mog2":
                 if self._mog2 is None:
                     self._mog2 = cv2.createBackgroundSubtractorMOG2(
                         history=MOG2_HISTORY, varThreshold=MOG2_VAR_THRESHOLD,
                         detectShadows=False)
-                fg_mask = foreground_mog2(self._mog2, warped_prev, gray)
+                if gap_diff is not None:
+                    # a plain threshold: MOG2 on the gap difference learns a target that
+                    # stays at one image position (a followed car) and leaves only speckle
+                    fg_mask = self._threshold_diff(gap_diff)
+                else:
+                    fg_mask = foreground_mog2(self._mog2, warped_prev, gray)
             elif mode == "flow":
                 fg_mask = foreground_flow(self._prev_gray, gray, H=H if warp_ok else None,
                                           threshold_px=flow_threshold_px)
+            elif gap_diff is not None:
+                fg_mask = self._threshold_diff(gap_diff)
             else:
                 fg_mask = foreground_diff(warped_prev, gray)
 
@@ -226,7 +288,14 @@ class MotionProcessor:
         if fg_mask is not None:
             min_px = float(getattr(cfg, "MIN_BLOB_AREA_PX", 10.0)) * (det_scale / 0.5) ** 2
             blobs, n_raw = detect_blobs(fg_mask, min_px, float("inf"), morph_k=morph_k)
+            merge_m = float(getattr(cfg, "BLOB_MERGE_M", 1.5))
+            if merge_m > 0 and gsd_m > 0 and len(blobs) > 1:
+                blobs = merge_blobs(blobs, merge_m / gsd_m)
             blobs = self._size_gate(blobs, geom_det, gsd_m)
+            if getattr(cfg, "VEGETATION_GATE", True) and blobs:
+                n_before = len(blobs)
+                blobs = self._vegetation_gate(blobs, detect)
+                self._vegetation_filtered += n_before - len(blobs)
             self._raw_blobs += n_raw
             if isolation_radius_px > 0:
                 n_before = len(blobs)
@@ -392,8 +461,102 @@ class MotionProcessor:
         )
         self._prev_gray = gray
         self._prev_geom_det = geom_det
+        self._hist.append((gray, H if warp_ok else None))
+        if self._last_ms is not None and frame_ms > self._last_ms:
+            self._dt_s = 0.9 * self._dt_s + 0.1 * (frame_ms - self._last_ms) / 1000.0
+        self._last_ms = frame_ms
         self.last_geom = geom                  # full-resolution geometry used for this frame
         return annotated, tracks
+
+    def _diff_gap(self, gsd_m: float) -> int:
+        """Frames to difference over: enough for a target at the minimum speed to move
+        DIFF_MIN_PX pixels at the reference GSD, at most DIFF_GAP_MAX_S. Only when a
+        target spans many pixels (DIFF_OBJECT_M / GSD >= DIFF_LARGE_OBJECT_PX): a small
+        target changes its whole footprint even with a sub-pixel shift, while a large
+        uniform one changes only at its edges. Far-away scenes keep one frame and
+        avoid the extra parallax of a long gap. One frame without geometry."""
+        cfg = self._cfg
+        gap_max = int(round(float(getattr(cfg, "DIFF_GAP_MAX_S", 0.5)) / max(self._dt_s, 1e-3)))
+        if gsd_m <= 0 or gap_max <= 1:
+            return 1
+        if float(getattr(cfg, "DIFF_OBJECT_M", 4.0)) / gsd_m < float(getattr(cfg, "DIFF_LARGE_OBJECT_PX", 12.0)):
+            return 1
+        v = float(getattr(cfg, "MIN_TARGET_SPEED_MS", 1.0)) * self._dt_s       # metres per frame
+        k = int(math.ceil(float(getattr(cfg, "DIFF_MIN_PX", 3.0)) * gsd_m / max(v, 1e-6)))
+        return max(1, min(k, gap_max))
+
+    def _vegetation_gate(self, blobs: list[dict], bgr: np.ndarray) -> list[dict]:
+        """Drop blobs on vegetation: excess-green chromaticity (2G-R-B)/(R+G+B) above
+        VEGETATION_EXG on more than VEGETATION_MAX_FRAC of the blob's box. From a low
+        drone, leaves in the wind and tall crowns (strong parallax, sliding outlines)
+        are the main source of false movers; a vehicle on a road beside them is not
+        green. Colour only: it does nothing on thermal or grey video."""
+        if bgr.ndim != 3:
+            return blobs
+        exg_min = float(getattr(self._cfg, "VEGETATION_EXG", 0.08))
+        frac_max = float(getattr(self._cfg, "VEGETATION_MAX_FRAC", 0.5))
+        out = []
+        for b in blobs:
+            x, y, w, h = (int(v) for v in b["bbox"])
+            p = bgr[max(0, y):y + max(1, h), max(0, x):x + max(1, w)].astype(np.float32)
+            if p.size == 0:
+                out.append(b)
+                continue
+            exg = (2 * p[..., 1] - p[..., 0] - p[..., 2]) / (p.sum(axis=2) + 1e-3)
+            if float((exg > exg_min).mean()) <= frac_max:
+                out.append(b)
+        return out
+
+    def _threshold_diff(self, d: np.ndarray) -> np.ndarray:
+        """DIFF_THRESHOLD grey levels, raised to DIFF_NOISE_K x the robust noise of the
+        difference over the covered part of the frame (texture, exposure changes)."""
+        v = d.ravel()[::7]
+        thr = float(getattr(self._cfg, "DIFF_THRESHOLD", 25))
+        if v.size > 100:
+            med = float(np.median(v))
+            thr = max(thr, med + float(getattr(self._cfg, "DIFF_NOISE_K", 4.0)) * 1.4826 * float(np.median(np.abs(v - med))))
+        _, m = cv2.threshold(d, thr, 255, cv2.THRESH_BINARY)
+        return m
+
+    def _chain_h(self, H_cur: np.ndarray, k: int) -> Optional[np.ndarray]:
+        """Ground homography from the frame k back to the current one."""
+        if k > len(self._hist):
+            return None
+        Hc = H_cur.copy()
+        for j in range(1, k):
+            Hj = self._hist[-j][1]                 # (frame -j-1) -> (frame -j)
+            if Hj is None:
+                return None
+            Hc = Hc @ Hj
+        return Hc
+
+    def _gap_difference(self, gray: np.ndarray, H_cur: np.ndarray, gsd_m: float,
+                        frame_ms: int) -> Optional[np.ndarray]:
+        """|I - W(I_-k)|, and with DIFF_DOUBLE the minimum with |I - W(I_-2k)|: the
+        place an object left k frames ago differs from only one of the two, so its
+        ghost drops out, while the object differs from both. Pixels the earlier frames
+        did not cover are zero. None: fall back to the one-frame difference."""
+        k = self._diff_gap(gsd_m)
+        while k > 1 and self._chain_h(H_cur, k) is None:
+            k -= 1
+        self._gaps.append(k)
+        if k <= 1:
+            return None
+        h, w = gray.shape
+        out = None
+        for kk in ((k, 2 * k) if getattr(self._cfg, "DIFF_DOUBLE", True) else (k,)):
+            Hk = self._chain_h(H_cur, kk)
+            if Hk is None:
+                continue
+            prev = self._hist[-kk][0]
+            wp = cv2.warpPerspective(prev, Hk, (w, h), flags=cv2.INTER_LINEAR,
+                                     borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            valid = cv2.warpPerspective(np.full_like(prev, 255), Hk, (w, h), flags=cv2.INTER_NEAREST,
+                                        borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            d = cv2.absdiff(wp, gray)
+            d[cv2.erode(valid, np.ones((5, 5), np.uint8)) == 0] = 0
+            out = d if out is None else np.minimum(out, d)
+        return out
 
     def _size_gate(self, blobs: list[dict], geom_det: Optional[FrameGeometry], gsd_ref: float) -> list[dict]:
         """Physical size gate, with the GSD at each blob's own position (it varies
@@ -439,6 +602,8 @@ class MotionProcessor:
             "visible_movers":     len(all_conf) - n_sup,
             "vlm_suppressed":     self._vlm_suppressed,
             "warp_failures":      self._warp_failures,
+            "vegetation_filtered": self._vegetation_filtered,
+            "diff_gap_median":    float(np.median(self._gaps)) if self._gaps else None,
             "warp_from_telemetry": self._warp_from_telemetry,
             "h_disagreement_px_median": round(float(np.median(hd)), 2) if hd else None,
             "blobs_raw":          self._raw_blobs,

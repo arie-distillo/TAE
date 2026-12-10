@@ -25,6 +25,7 @@ Outputs per run (<out>/<clip>_<telemetry>/):
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import math
 import platform
@@ -165,7 +166,12 @@ def cmd_gate(a) -> None:
     gate = json.loads((Path(__file__).with_name("motion_gate.json")).read_text(encoding="utf-8"))
     r = float(gate["radius_px"])
     failed = 0
-    for run_dir in a.run_dirs:
+    run_dirs = []
+    for arg in a.run_dirs:            # Windows shells do not expand wildcards: do it here
+        run_dirs += sorted(glob.glob(arg)) if any(c in arg for c in "*?[") else [arg]
+    if not run_dirs:
+        raise SystemExit(f"no run folders match {a.run_dirs}")
+    for run_dir in run_dirs:
         d = Path(run_dir)
         summary = json.loads((d / "summary.json").read_text(encoding="utf-8"))
         clip = Path(summary["video"]).stem

@@ -500,6 +500,8 @@ class MotionTrack:
     wf_locked:      bool  = False      # "clear" with strong evidence: not re-tested (asymmetric rule)
     obs:            list  = field(default_factory=list)  # core.motion_geo.Observation per located hit
     off_ground:     int   = 0          # hits whose ray does not reach the ground (above the horizon)
+    res_chi:        list  = field(default_factory=list)  # residual-motion chi2 per measured hit (core/residual_motion.py)
+    res_locked:     bool  = False      # residual motion showed independent motion: stays a mover
     cam_baseline_m: float = 0.0        # camera travel span at last WF eval (diagnostic)
     last_wf_test_n: int   = -1         # geo_history length at the last WF evaluation
     is_isolated: bool = True   # True = no other confirmed track within isolation radius

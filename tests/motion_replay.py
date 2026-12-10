@@ -142,6 +142,8 @@ def cmd_run(a) -> None:
         "tracks": [{"track_id": t.track_id, "wf_status": t.wf_status,
                     "wf_variance_m": t.wf_variance_m, "wf_best_h_m": t.wf_best_h_m,
                     "hits": hits.get(t.track_id, []),
+                    "res_chi": [round(float(c), 3) for c in t.res_chi], "res_locked": t.res_locked,
+                    "suppressed_by": t.suppressed_by,
                     "geo_history": t.geo_history, "camera_history": t.camera_history}
                    for t in tracks],
     }

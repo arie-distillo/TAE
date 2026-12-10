@@ -23,6 +23,7 @@ from drongo import FrameGeometry, apply_h, relative_homography
 
 from core.attitude import AttitudeRefiner
 from core import motion_geo
+from core import residual_motion
 from drongo import PoseSigma
 
 from core.motion import (
@@ -72,6 +73,12 @@ class MotionProcessor:
         # gimbal angles refined from the image (DJI stores them in 0.1 deg steps)
         self._attitude = (AttitudeRefiner(tau_s=getattr(cfg, "ATTITUDE_TAU_S", 5.0))
                           if getattr(cfg, "ATTITUDE_REFINE", True) else None)
+        # residual motion under each blob vs parallax of static objects (plane + parallax)
+        self._residual = (residual_motion.ResidualMotion(
+                              gap_max=int(getattr(cfg, "RES_GAP_MAX", 4)),
+                              parallax_max_px=float(getattr(cfg, "RES_PARALLAX_MAX_PX", 3.0)),
+                              kappa=float(getattr(cfg, "RES_KAPPA", 0.1)))
+                          if getattr(cfg, "RESIDUAL_TEST", True) else None)
 
         self._warp_failures = 0
         self._warp_from_telemetry = 0
@@ -95,6 +102,8 @@ class MotionProcessor:
         self._prev_geom_det = None
         if self._attitude is not None:
             self._attitude.reset()
+        if self._residual is not None:
+            self._residual.reset()
 
     def process_frame(
         self,
@@ -168,6 +177,8 @@ class MotionProcessor:
                 geom = scaled_geometry(geom_det, full_w, full_h)
             else:
                 H_raw = None
+        if self._residual is not None:
+            self._residual.push(gray, geom_det if pose_is_measured else None)
         if self._prev_gray is not None:
             H_tel = None
             if geom_det is not None and self._prev_geom_det is not None:
@@ -337,6 +348,21 @@ class MotionProcessor:
                     track.suppressed    = False
                     track.suppressed_by = ""
                 _wf_update_confidence(track, min_var, _wf_thr)
+
+        # ── Residual-motion test (after the fixed-point test, can only make movers static) ──
+        if self._residual is not None and geom_det is not None and pose_is_measured:
+            h_hint_default = float(getattr(cfg, "RES_H_HINT_M", 30.0))
+            # only tracks the fixed-point test leaves as movers (or that this test made static)
+            todo = [t for t in tracks
+                    if t.miss_count == 0 and t.hit_count >= 2
+                    and (t.wf_status in ("clear", "pending") or t.suppressed_by == "parallax")]
+            pts = [(np.array([t.cx, t.cy], float),
+                    t.wf_best_h_m if t.wf_best_h_m > -1e5 and t.wf_chi2 >= 0 else h_hint_default) for t in todo]
+            for track, m in zip(todo, self._residual.measure_many(pts)):
+                if m is not None:
+                    track.res_chi.append(m[0])
+                if track.confirmed:
+                    residual_motion.decide(track, cfg)
 
         if isolation_radius_px > 0:
             active_conf = [t for t in tracks if t.confirmed and t.wf_status == "clear"]

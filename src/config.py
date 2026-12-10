@@ -189,6 +189,16 @@ class Settings(BaseSettings):
     MOTION_POSE_JITTER_POS_M: float = 0.1     # frame-to-frame GPS position error
     MOTION_SHOW_UNVERIFIED:  bool  = False    # map tracks that could not be tested (no telemetry)
     MOTION_SAVE_VIDEO:       bool  = True     # write the annotated motion video (motion_tracks/motion_annotated.mp4)
+    # ── Residual-motion test (plane + parallax, core/residual_motion.py) ──────
+    MOTION_RESIDUAL_TEST:    bool  = True     # second test after the fixed-point test: can make movers static
+    MOTION_RES_GAP_MAX:      int   = 4        # longest frame gap for the residual-motion measurement
+    MOTION_RES_PARALLAX_MAX_PX: float = 3.0   # gap chosen so a static point would show at most this parallax
+    MOTION_RES_KAPPA:        float = 0.1      # LK error share of the displacement (repetitive structure)
+    MOTION_RES_STATIC:       float = 1.5      # median chi2 at or below this: content under the blob is static
+    MOTION_RES_LOCK:         float = 0.0      # >0: median chi2 of a recent window above this locks a mover (off: LK bursts on cranes)
+    MOTION_RES_WINDOW:       int   = 15       # samples in that window
+    MOTION_RES_MIN_SAMPLES:  int   = 10       # samples before the test decides
+    MOTION_RES_H_HINT_M:     float = 30.0     # height assumed for choosing the gap before the fixed-point fit
     MOTION_MIN_BLOB_AREA_PX: float = 10.0  # smallest blob (px at half-resolution 4K) taken as a detection;
     #                                        below it MOG2 output is mostly pixel noise. 10 px matches the
     #                                        effective floor of the pre-drongo code on 4K footage.

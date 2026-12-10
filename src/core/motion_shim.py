@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import cv2
+import numpy as np
 
 from config import settings, MissionPaths
 from core.app_state import _state
@@ -89,6 +90,15 @@ def _cfg_from_settings() -> types.SimpleNamespace:
     cfg.CENTROID_SIGMA_PX  = getattr(s, "MOTION_CENTROID_SIGMA_PX",    2.0)
     cfg.POSE_JITTER_DEG    = getattr(s, "MOTION_POSE_JITTER_DEG",     0.01)
     cfg.POSE_JITTER_POS_M  = getattr(s, "MOTION_POSE_JITTER_POS_M",    0.1)
+    cfg.RESIDUAL_TEST      = getattr(s, "MOTION_RESIDUAL_TEST",       True)
+    cfg.RES_GAP_MAX        = getattr(s, "MOTION_RES_GAP_MAX",            4)
+    cfg.RES_PARALLAX_MAX_PX = getattr(s, "MOTION_RES_PARALLAX_MAX_PX", 3.0)
+    cfg.RES_KAPPA          = getattr(s, "MOTION_RES_KAPPA",            0.1)
+    cfg.RES_STATIC         = getattr(s, "MOTION_RES_STATIC",           1.5)
+    cfg.RES_LOCK           = getattr(s, "MOTION_RES_LOCK",             0.0)
+    cfg.RES_WINDOW         = getattr(s, "MOTION_RES_WINDOW",            15)
+    cfg.RES_MIN_SAMPLES    = getattr(s, "MOTION_RES_MIN_SAMPLES",       10)
+    cfg.RES_H_HINT_M       = getattr(s, "MOTION_RES_H_HINT_M",        30.0)
     cfg.ATTITUDE_TAU_S     = getattr(s, "MOTION_ATTITUDE_TAU_S",       5.0)
     return cfg
 
@@ -138,6 +148,8 @@ def _track_to_dict(t) -> dict:
             "confidence":    round(t.confidence, 3),
             "wf_variance_m": round(t.wf_variance_m, 4) if t.wf_variance_m >= 0 else None,
             "wf_chi2":       round(t.wf_chi2, 2) if t.wf_chi2 >= 0 else None,
+            "res_chi2_median": round(float(np.median(t.res_chi)), 2) if t.res_chi else None,
+            "res_locked":    t.res_locked,
             "wf_best_h_m":   round(t.wf_best_h_m, 1) if t.wf_best_h_m > -1e6 else None,
             "map_color":     map_color,
             "trajectory":    trajectory,

@@ -1932,7 +1932,18 @@ async def upload(request: Request):
                     break
 
         srt_frames = None
-        if srt_path:
+        if getattr(settings, "TELEMETRY_VIA_DRONGO", True):
+            # drongo's readers first: they decode current DJI gimbal angles correctly
+            try:
+                from core.georef import srt_frames_from_video
+                srt_frames = srt_frames_from_video(video_path, srt_path, step_ms=33)
+                if srt_frames:
+                    logger.info(f"Telemetry (drongo) for '{video_path.name}': {len(srt_frames)} frames")
+            except Exception as e:
+                logger.warning(f"drongo telemetry failed for {video_path.name}: {e}")
+        if srt_frames:
+            pass
+        elif srt_path:
             try:
                 srt_frames = _srt_parser.parse(srt_path)
                 logger.info(

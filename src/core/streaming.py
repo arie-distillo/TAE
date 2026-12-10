@@ -187,8 +187,10 @@ class StreamManager:
             # is rejected by the mp4 muxer), so we parse the source directly
             # and supply the full SRTFrame list to VideoSampler per segment.
             try:
+                from core.georef import srt_frames_from_video
                 from core.video import DJIProtobufParser
-                self._source_telem = DJIProtobufParser().parse(Path(url))
+                self._source_telem = (srt_frames_from_video(Path(url), step_ms=33)
+                                      or DJIProtobufParser().parse(Path(url)))
                 logger.info(
                     "Pre-parsed %d djmd telemetry frames from source",
                     len(self._source_telem),

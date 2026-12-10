@@ -111,3 +111,28 @@ class GeoContext:
             p = self.track[0].with_(t_ms=t_ms)
             return FrameGeometry.from_pose(p, self.camera, w, h, self.frame)
         return self.provider.geometry(t_ms, w, h)
+
+
+def srt_frames_from_video(video: Path, sidecar: Optional[Path] = None, step_ms: int = 0):
+    """TAE SRTFrame list from drongo's telemetry readers (SRT sidecar first, then
+    embedded), for the frame-sampling and object-detection paths. drongo decodes
+    the gimbal angles of current DJI models (M3E) that TAE's own protobuf parser
+    gets wrong. step_ms > 0 resamples the track (GPS-hold collapsed, interpolated)
+    at that interval; 0 keeps the recorded samples. None without telemetry."""
+    from core.video import SRTFrame
+    ctx = GeoContext.from_video(Path(video), sidecar)
+    if ctx is None or not ctx.pose_is_measured:
+        return None
+    track = ctx.track
+    if step_ms > 0:
+        t0, t1 = track.span_ms
+        poses = [track.at(t) for t in range(int(t0), int(t1) + 1, int(step_ms))]
+    else:
+        poses = list(track)
+    out = []
+    for i, p in enumerate(q for q in poses if q is not None):
+        out.append(SRTFrame(
+            frame_idx=i, timestamp_ms=int(p.t_ms), lat=p.lat_deg, lon=p.lon_deg, alt_m=p.alt_agl_m,
+            gimbal_pitch=p.gimbal_pitch_deg, gimbal_yaw=p.gimbal_yaw_deg, gimbal_roll=p.gimbal_roll_deg,
+            flight_yaw=p.body_yaw_deg if p.body_yaw_deg is not None else p.gimbal_yaw_deg))
+    return out or None

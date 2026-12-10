@@ -120,7 +120,11 @@ def run_ingestion(
 
         try:
             fh, fw = img_cv2.shape[:2]
-            frame_fp = spatial.compute_footprint(
+            # drongo geometry with the gimbal pitch and roll (oblique video); the
+            # old nadir quadrilateral only when the pose cannot be built
+            geom = spatial.frame_geometry(telemetry, fw, fh) \
+                if getattr(settings, "OD_DRONGO_FOOTPRINTS", True) else None
+            frame_fp = None if geom is not None else spatial.compute_footprint(
                 lat           = telemetry["lat"],
                 lon           = telemetry["lon"],
                 alt_m         = telemetry["z"],
@@ -132,7 +136,11 @@ def run_ingestion(
             rows: list[dict] = []
             for tile_img, tx, ty, tw, th in _iter_tiles(img_cv2, tile_size, tile_overlap):
                 vector   = search_lib.encode_image(tile_img)
-                tile_fp  = _tile_footprint(frame_fp, tx, ty, tw, th, fw, fh)
+                tile_fp  = (spatial.tile_footprint_geom(
+                                geom, tx, ty, tw, th,
+                                (float(telemetry["lat"]), float(telemetry["lon"])))
+                            if geom is not None else
+                            _tile_footprint(frame_fp, tx, ty, tw, th, fw, fh))
                 tile_fname = f"{parent_path.stem}_t{tx}_{ty}.jpg"
 
                 rows.append({

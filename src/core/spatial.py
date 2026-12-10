@@ -1,6 +1,8 @@
+import math
+from typing import Generator, Optional, Tuple
+
 import numpy as np
 import cv2
-from typing import Generator, Tuple
 from config import settings
 
 
@@ -201,6 +203,71 @@ class SpatialEngine:
                 (t_se[1], t_se[0]), (t_sw[1], t_sw[0]),
                 (t_nw[1], t_nw[0]),
             ]
+        }
+
+    # ------------------------------------------------------------------
+    # drongo geometry (oblique views): the same model the motion worker uses
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def frame_geometry(telemetry: dict, img_w: int, img_h: int):
+        """drongo FrameGeometry for one frame from its telemetry dict
+        (lat, lon, z = AGL, gimbal_yaw / gimbal_pitch / gimbal_roll in degrees),
+        with the camera from CAMERA_* settings. None without a usable pose."""
+        from drongo import FrameGeometry, LocalFrame, PoseSample
+        from core.georef import camera_from_settings
+        lat, lon, z = telemetry.get("lat"), telemetry.get("lon"), telemetry.get("z")
+        if lat is None or lon is None or not z or float(z) <= 0:
+            return None
+        pitch = telemetry.get("gimbal_pitch")
+        pose = PoseSample(0, float(lat), float(lon), float(z),
+                          float(telemetry.get("gimbal_yaw") or 0.0),
+                          float(-90.0 if pitch is None else pitch),
+                          float(telemetry.get("gimbal_roll") or 0.0))
+        return FrameGeometry.from_pose(pose, camera_from_settings(), int(img_w), int(img_h),
+                                       LocalFrame(float(lat), float(lon)))
+
+    @staticmethod
+    def _ground_pixel(geom, u: float, v: float, max_range_m: float) -> Optional[Tuple[float, float]]:
+        """(lat, lon) of pixel (u, v); a pixel above the horizon or beyond
+        max_range_m is moved down its column to the farthest ground point in range."""
+        def ok(vv):
+            en = geom.pixel_to_en([[u, vv]])[0]
+            if not np.all(np.isfinite(en)):
+                return False
+            return float(np.linalg.norm(en - geom.camera_enu_m[:2])) <= max_range_m
+        if not ok(v):
+            lo = v
+            hi = float(geom.intrinsics.img_h_px) - 0.5
+            if not ok(hi):
+                return None
+            for _ in range(30):
+                mid = (lo + hi) / 2
+                lo, hi = (lo, mid) if ok(mid) else (mid, hi)
+            v = hi
+        lat, lon = geom.pixel_to_lat_lon([[u, v]])[0]
+        return float(lat), float(lon)
+
+    def tile_footprint_geom(self, geom, x_off: int, y_off: int, tile_w: int, tile_h: int,
+                            fallback: Tuple[float, float]) -> dict:
+        """Tile footprint by projecting its four pixel corners through drongo.
+        Same keys as compute_tile_footprint(). A tile that sees no ground within
+        OD_MAX_GROUND_RANGE_M collapses to `fallback` (the camera position)."""
+        r = float(getattr(settings, "OD_MAX_GROUND_RANGE_M", 3000.0))
+        px = {"nw": (x_off, y_off), "ne": (x_off + tile_w, y_off),
+              "se": (x_off + tile_w, y_off + tile_h), "sw": (x_off, y_off + tile_h)}
+        corners = {k: self._ground_pixel(geom, float(u), float(v), r) for k, (u, v) in px.items()}
+        if any(c is None for c in corners.values()):
+            corners = {k: fallback for k in corners}
+            gsd = float("nan")
+        else:
+            gsd = float(geom.gsd_m_per_px([[x_off + tile_w / 2, y_off + tile_h / 2]])[0])
+        nw, ne, se, sw = corners["nw"], corners["ne"], corners["se"], corners["sw"]
+        return {
+            "gsd_cm_px": round(gsd * 100, 2) if math.isfinite(gsd) else 0.0,
+            "nw": nw, "ne": ne, "se": se, "sw": sw,
+            "polygon_lonlat": [(nw[1], nw[0]), (ne[1], ne[0]), (se[1], se[0]),
+                               (sw[1], sw[0]), (nw[1], nw[0])],
         }
 
     # ------------------------------------------------------------------

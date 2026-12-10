@@ -157,6 +157,9 @@ class Settings(BaseSettings):
     # ── Camera model for drongo geometry (core/georef.py) ────────────────────
     # Only the ratio sensor width / focal length matters (horizontal field of
     # view); aspect ratio and pixel size follow the actual frame size.
+    TELEMETRY_VIA_DRONGO:  bool  = True   # video telemetry for frame sampling / detection from drongo's readers
+    OD_DRONGO_FOOTPRINTS:  bool  = True   # tile footprints from drongo (gimbal pitch/roll), not the nadir quad
+    OD_MAX_GROUND_RANGE_M: float = 3000.0 # tile corners farther than this (or above the horizon) are pulled in
     CAMERA_PRESET:      str   = "equiv_24mm"  # drongo preset; empty = the two values below. 24 mm
     #                                    full-frame equivalent (HFOV 73.7 deg) fits the Mavic 3E wide
     #                                    camera: measured on city1-25-40 from image vs telemetry pitch rate

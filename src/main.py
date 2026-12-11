@@ -1165,7 +1165,7 @@ async def stream_start(request: Request):
 
         _state["video_files"] = list(_state.get("video_files", []))  # keep existing
         logger.info("Stream started: url=%s lat=%s lon=%s", url, lat, lon)
-        return JSONResponse({"ok": True})
+        return JSONResponse({"ok": True, "motion": motion_on})
     except Exception as e:
         logger.error("Stream start error: %s", e)
         return JSONResponse({"ok": False, "error": str(e)})
@@ -1600,11 +1600,21 @@ def serve_map():
     map_file = paths.maps / "map.html"
     if not map_file.exists():
         _build_map()
-    return FileResponse(
-        str(map_file),
-        media_type = "text/html",
-        headers    = {"Cache-Control": "no-cache, no-store, must-revalidate"},
-    )
+    from starlette.responses import Response
+    # read the whole file, then send it: the map is rewritten every few seconds while
+    # streaming, and FileResponse would send a size taken before the rewrite
+    try:
+        content = map_file.read_bytes()
+    except OSError:
+        return Response("Map not ready", status_code=503)
+    return Response(content, media_type="text/html",
+                    headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
+
+
+@rt("/map/version")
+def map_version():
+    """Version of the saved map (ms timestamp); the page reloads the map only when it changed."""
+    return {"version": _state.get("map_version")}
 
 @rt("/tile_img/{key}")
 def serve_tile_img(key: str):

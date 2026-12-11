@@ -337,7 +337,17 @@ def _build_map() -> None:
     ))
 
     map_file = paths.maps / "map.html"
-    m.save(str(map_file))
+    # write a temporary file and swap it in, so /map never reads a half-written map
+    tmp_file = map_file.with_suffix(".tmp.html")
+    m.save(str(tmp_file))
+    for _ in range(5):
+        try:
+            os.replace(tmp_file, map_file)
+            break
+        except PermissionError:          # Windows: a reader has the file open for a moment
+            time.sleep(0.05)
+    else:
+        logger.warning("Map not replaced (file busy): %s", map_file)
     _state["map_version"] = int(time.time() * 1000)
     logger.info("Map saved to %s (version %s)", map_file, _state["map_version"])
 

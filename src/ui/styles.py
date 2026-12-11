@@ -1010,47 +1010,77 @@ function scrollChat() {
   if (el) el.scrollTop = el.scrollHeight;
 }
  
-// guard prevents concurrent refreshes that create stacked iframes
+// Map refresh without flicker: the new map loads in a hidden iframe on top of the
+// old one, takes over the user's view, waits for its tiles, and only then replaces it.
+// {ifChanged: true} skips the reload when the server's map version is unchanged.
 var _mapRefreshBusy = false;
+window._mapLoadedVersion = null;
 
-function refreshMap() {
-  if (_mapRefreshBusy) return;
-  var f = document.getElementById('tae-map-frame');
-  if (!f) return;
-  _mapRefreshBusy = true;
-  f.src = '/map?_ts=' + Date.now();
-  // Release lock once the iframe has reloaded (or after 6 s fallback)
-  var savedView = null;
+function _leafletMap(win) {
   try {
-    var iw = f.contentWindow;
-    var lm = Object.values(iw).find(
-      function(v){ return v && v._leaflet_id !== undefined && typeof v.getCenter === 'function'; });
-    if (lm) { var c = lm.getCenter(); savedView = {lat: c.lat, lng: c.lng, zoom: lm.getZoom()}; }
-  } catch(e) {}
+    return Object.values(win).find(function(v) {
+      return v && v._leaflet_id !== undefined && typeof v.getCenter === 'function'; });
+  } catch (e) { return null; }
+}
 
-  var released = false;
-  function _release() { if (!released) { released = true; _mapRefreshBusy = false; } }
+function refreshMap(opts) {
+  opts = opts || {};
+  if (_mapRefreshBusy) return;
+  var old = document.getElementById('tae-map-frame');
+  if (!old) return;
+  _mapRefreshBusy = true;
+  fetch('/map/version').then(function(r) { return r.json(); })
+    .catch(function() { return {version: null}; })
+    .then(function(d) {
+      if (opts.ifChanged && d.version != null && d.version === window._mapLoadedVersion) {
+        _mapRefreshBusy = false;
+        return;
+      }
+      _swapMap(old, d.version);
+    });
+}
+
+function _swapMap(old, version) {
+  var savedView = null;
+  var lm = _leafletMap(old.contentWindow);
+  if (lm) {
+    try { var c = lm.getCenter(); savedView = {lat: c.lat, lng: c.lng, zoom: lm.getZoom()}; } catch (e) {}
+  }
+  var f = document.createElement('iframe');
+  f.style.cssText = 'position:absolute;top:0;left:0;width:100%;height:100%;border:none;visibility:hidden';
+  var finished = false;
+  function show() {
+    if (finished) return;
+    finished = true;
+    f.style.visibility = 'visible';
+    if (old.parentNode) old.remove();
+    f.id = 'tae-map-frame';
+    window._mapLoadedVersion = version;
+    _mapRefreshBusy = false;
+  }
   f.onload = function() {
-    if (savedView) {
-      try {
-        var iw2 = f.contentWindow;
-        var lm2 = Object.values(iw2).find(
-          function(v){ return v && v._leaflet_id !== undefined && typeof v.setView === 'function'; });
-        // Only restore if user was zoomed in at least as far as the new map's zoom.
-        // When the server jumps to a higher zoom (new area detected), let it show.
-        if (lm2 && savedView.zoom >= lm2.getZoom()) {
-          lm2.setView([savedView.lat, savedView.lng], savedView.zoom, {animate: false});
-        }
-      } catch(e) {}
+    var lm2 = _leafletMap(f.contentWindow);
+    // Keep the user's view unless the server zoomed further in (new area to show)
+    if (lm2 && savedView && savedView.zoom >= lm2.getZoom()) {
+      try { lm2.setView([savedView.lat, savedView.lng], savedView.zoom, {animate: false}); } catch (e) {}
     }
-    _release();
+    // Show once the base tiles are drawn (or after 1.5 s at most)
+    var tiles = null;
+    if (lm2) lm2.eachLayer(function(l) { if (!tiles && l.getTileUrl) tiles = l; });
+    if (tiles && tiles.isLoading && tiles.isLoading()) tiles.once('load', show);
+    setTimeout(show, tiles ? 1500 : 100);
   };
-  setTimeout(_release, 6000);
+  old.parentNode.style.position = 'relative';
+  old.parentNode.appendChild(f);
+  f.src = '/map?_ts=' + Date.now();
+  setTimeout(function() {            // never stay busy: drop a map that did not load
+    if (!finished) { finished = true; f.remove(); _mapRefreshBusy = false; }
+  }, 10000);
 }
 
 // Only refresh during active streaming — map is static when stopped
 window._bgMapRefreshId = setInterval(function() {
-  if (window._streamRunning && document.getElementById('tae-map-frame')) refreshMap();
+  if (window._streamRunning && document.getElementById('tae-map-frame')) refreshMap({ifChanged: true});
 }, 20000);
 
 function showPanel(id) {
@@ -1134,6 +1164,7 @@ function startStream(event) {
     if (d.ok) {
       _setNavStreamBtn(true);
       showPanel('tae-video-panel');
+      if (d.motion) showPanel('tae-monitor-panel');   // motion markup lives in Monitor
       htmx.ajax('GET', '/stream/panel', {target: '#video-panel', swap: 'innerHTML'});
       if (window._streamPollId) clearInterval(window._streamPollId);
       window._streamPollId = setInterval(function() {
@@ -1155,7 +1186,7 @@ function startStream(event) {
               return;
             }
             if (data.pending) {
-              refreshMap();
+              refreshMap({ifChanged: true});
               htmx.ajax('GET', '/detections_panel_content',
                 {target: '#det-panel-list', swap: 'innerHTML'});
               var img = document.getElementById('stream-frame-img');

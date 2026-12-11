@@ -1,0 +1,22 @@
+image: data/assets/grass_terrain.jpg
+altitude: 40
+speed: 1.5
+fps: 10
+pattern: straight
+overlap: 0
+output: output/synth/coco_people
+extract_frames: false
+telemetry_format: embedded
+clip_to_targets: true
+clip_padding_sec: 3.0
+tracking_targets:
+- id: person_a
+  png: data/assets/person_a.png
+  real_size_m: 0.6
+  speed_ms: 1.2
+- id: person_b
+  png: data/assets/person_b.png
+  real_size_m: 0.6
+  speed_ms: 1.2
+  direction_deg: 90
+  same_pass_as: person_a

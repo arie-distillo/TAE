@@ -1,0 +1,22 @@
+image: data/assets/grass_terrain.jpg
+altitude: 40
+speed: 1.5
+fps: 10
+pattern: straight
+overlap: 0
+output: output/synth/coco_animals
+extract_frames: false
+telemetry_format: embedded
+clip_to_targets: true
+clip_padding_sec: 3.0
+tracking_targets:
+- id: cow_a
+  png: data/assets/cow_a.png
+  real_size_m: 2.4
+  speed_ms: 1.0
+- id: horse_a
+  png: data/assets/horse_a.png
+  real_size_m: 2.4
+  speed_ms: 1.5
+  direction_deg: 270
+  same_pass_as: cow_a

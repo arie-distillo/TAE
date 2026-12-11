@@ -1,0 +1,22 @@
+image: data/assets/grass_terrain.jpg
+altitude: 40
+speed: 1.5
+fps: 10
+pattern: straight
+overlap: 0
+output: output/synth/lvis_animals
+extract_frames: false
+telemetry_format: embedded
+clip_to_targets: true
+clip_padding_sec: 3.0
+tracking_targets:
+- id: deer_a
+  png: data/assets/deer_a.png
+  real_size_m: 1.5
+  speed_ms: 3.0
+- id: camel_a
+  png: data/assets/camel_a.png
+  real_size_m: 3.0
+  speed_ms: 1.0
+  direction_deg: 90
+  same_pass_as: deer_a

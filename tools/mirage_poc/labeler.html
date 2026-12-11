@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Frame labeler</title>
+<style>
+  body { font: 14px system-ui, sans-serif; margin: 12px; background: #1b1d21; color: #e6e6e6; }
+  #bar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; }
+  button, input, select { font: inherit; padding: 4px 8px; }
+  #wrap { position: relative; display: inline-block; max-width: 100%; }
+  canvas { max-width: 100%; cursor: crosshair; display: block; border: 1px solid #444; }
+  #info { color: #9aa; }
+  kbd { background: #333; border-radius: 3px; padding: 1px 5px; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <input type="file" id="files" accept="image/*" multiple>
+  <label>Class <input id="cls" value="car" size="10"></label>
+  <button id="prev">&larr; Prev</button>
+  <button id="next">Next &rarr;</button>
+  <button id="undo">Undo box</button>
+  <button id="load">Load labels.json</button>
+  <button id="save">Save labels.json</button>
+  <span id="info">Choose the frames from the run's <code>frames</code> folder.</span>
+</div>
+<div>Drag to draw a box. <kbd>&larr;</kbd>/<kbd>&rarr;</kbd> change frame, <kbd>Z</kbd> undoes the last box.
+  A frame you visit with no boxes is saved as "no targets"; frames you never open are left out.</div>
+<div id="wrap"><canvas id="cv"></canvas></div>
+<input type="file" id="loadf" accept=".json" hidden>
+<script>
+const $ = id => document.getElementById(id);
+const cv = $('cv'), ctx = cv.getContext('2d');
+let files = [], idx = -1, img = null, labels = {}, drag = null;
+
+function draw() {
+  if (!img) return;
+  ctx.drawImage(img, 0, 0);
+  const lw = Math.max(2, cv.width / 600);
+  ctx.lineWidth = lw; ctx.font = `${Math.round(lw * 7)}px sans-serif`;
+  for (const b of labels[files[idx].name] || []) box(b.bbox, b.label, '#4ade80');
+  if (drag) box([drag.x0, drag.y0, drag.x1, drag.y1], '', '#facc15');
+  const n = (labels[files[idx].name] || []).length;
+  $('info').textContent = `${idx + 1}/${files.length}  ${files[idx].name}  — ${n} box(es); ` +
+    `${Object.keys(labels).length} frame(s) labelled`;
+}
+function box(b, text, col) {
+  const [x1, y1, x2, y2] = [Math.min(b[0], b[2]), Math.min(b[1], b[3]), Math.max(b[0], b[2]), Math.max(b[1], b[3])];
+  ctx.strokeStyle = col; ctx.fillStyle = col;
+  ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+  if (text) ctx.fillText(text, x1, Math.max(12, y1 - 4));
+}
+function show(i) {
+  if (!files.length) return;
+  idx = Math.max(0, Math.min(files.length - 1, i));
+  const f = files[idx], im = new Image();
+  im.onload = () => {
+    img = im; cv.width = im.naturalWidth; cv.height = im.naturalHeight;
+    labels[f.name] = labels[f.name] || [];
+    draw(); URL.revokeObjectURL(im.src);
+  };
+  im.src = URL.createObjectURL(f);
+}
+function pos(e) {
+  const r = cv.getBoundingClientRect();
+  return [Math.round((e.clientX - r.left) * cv.width / r.width),
+          Math.round((e.clientY - r.top) * cv.height / r.height)];
+}
+cv.addEventListener('mousedown', e => { if (!img) return; const [x, y] = pos(e); drag = {x0: x, y0: y, x1: x, y1: y}; });
+cv.addEventListener('mousemove', e => { if (!drag) return; [drag.x1, drag.y1] = pos(e); draw(); });
+window.addEventListener('mouseup', () => {
+  if (!drag) return;
+  const b = [Math.min(drag.x0, drag.x1), Math.min(drag.y0, drag.y1), Math.max(drag.x0, drag.x1), Math.max(drag.y0, drag.y1)];
+  drag = null;
+  if (b[2] - b[0] >= 4 && b[3] - b[1] >= 4)
+    labels[files[idx].name].push({label: $('cls').value.trim() || 'object', bbox: b});
+  draw();
+});
+function undo() { if (idx >= 0) { labels[files[idx].name].pop(); draw(); } }
+$('files').addEventListener('change', e => {
+  files = [...e.target.files].sort((a, b) => a.name.localeCompare(b.name)); show(0);
+});
+$('prev').onclick = () => show(idx - 1);
+$('next').onclick = () => show(idx + 1);
+$('undo').onclick = undo;
+$('load').onclick = () => $('loadf').click();
+$('loadf').addEventListener('change', async e => {
+  labels = JSON.parse(await e.target.files[0].text()); if (idx >= 0) show(idx);
+});
+$('save').onclick = () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(labels, null, 1)], {type: 'application/json'}));
+  a.download = 'labels.json'; a.click();
+};
+window.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT') return;
+  if (e.key === 'ArrowLeft') show(idx - 1);
+  else if (e.key === 'ArrowRight') show(idx + 1);
+  else if (e.key.toLowerCase() === 'z') undo();
+});
+</script>
+</body>
+</html>

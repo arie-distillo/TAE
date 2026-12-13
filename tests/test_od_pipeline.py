@@ -1,0 +1,262 @@
+"""Local OD pipeline (docs/od-pipeline-design.md): geolocation, detector inputs,
+detector-paced worker, per-track VLM queue, slim intent.  No model downloads:
+the detector and the VLM are stubbed."""
+import math
+import sys
+import threading
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from core.spatial import SpatialEngine                     # noqa: E402
+from core.geo import haversine_m                           # noqa: E402
+from ai import detection_pipeline as dp                    # noqa: E402
+
+W, H = 3840, 2160
+LAT, LON = 32.04, 34.84
+
+
+def _row(fp: dict, x, y, w, h, parent="/x/f1.jpg") -> dict:
+    r = {"parent_path": parent, "image_path": "t.jpg", "tile_x": x, "tile_y": y,
+         "tile_w": w, "tile_h": h, "lat": LAT, "lon": LON, "alt_m": 85.0, "gimbal_yaw": 0.0,
+         "gsd_cm_px": 2.0}
+    for k in ("nw", "ne", "se", "sw"):
+        r[f"fp_{k}_lat"], r[f"fp_{k}_lon"] = fp[k]
+    return r
+
+
+def _geom(pitch, yaw=30.0):
+    s = SpatialEngine()
+    tel = {"lat": LAT, "lon": LON, "z": 85.0, "gimbal_yaw": yaw, "gimbal_pitch": pitch, "gimbal_roll": 0.0}
+    return s, s.frame_geometry(tel, W, H)
+
+
+# ── geolocation ───────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("pitch", [-90.0, -60.0, -40.0])
+def test_homography_matches_drongo_projection(pitch):
+    s, g = _geom(pitch)
+    rec = _row(s.tile_footprint_geom(g, 0, 0, W, H, (LAT, LON)), 0, 0, W, H)
+    for u, v in [(1920, 1080), (300, 200), (3600, 2000), (1920, 150)]:
+        truth = g.pixel_to_lat_lon([[u, v]])[0]
+        got = dp.pixel_to_geo(rec, u, v)
+        assert haversine_m(truth[0], truth[1], *got) < 0.05
+
+
+def test_bilinear_would_be_off_for_oblique_frames():
+    """Why the homography: at -40 deg bilinear interpolation over a whole frame is tens of m off."""
+    s, g = _geom(-40.0)
+    fp = s.tile_footprint_geom(g, 0, 0, W, H, (LAT, LON))
+    truth = g.pixel_to_lat_lon([[1920, 540]])[0]
+    bil = dp._bilinear(fp["nw"], fp["ne"], fp["sw"], fp["se"], 0.5, 0.25)
+    assert haversine_m(truth[0], truth[1], *bil) > 10.0
+
+
+def test_collapsed_footprint_falls_back_to_bilinear():
+    rec = _row({k: (LAT, LON) for k in ("nw", "ne", "se", "sw")}, 0, 0, 640, 640)
+    assert dp.footprint_homography(rec) is None
+    assert dp.pixel_to_geo(rec, 10, 10) == pytest.approx((LAT, LON))
+
+
+# ── detector inputs ───────────────────────────────────────────────────────────
+
+def _tile_rows(s, g, parent="/x/f1.jpg"):
+    rows = []
+    stride = 640 - 64
+    for y in range(0, H, stride):
+        for x in range(0, W, stride):
+            w, h = min(640, W - x), min(640, H - y)
+            rows.append(_row(s.tile_footprint_geom(g, x, y, w, h, (LAT, LON)), x, y, w, h, parent))
+    return rows
+
+
+def test_frame_mode_merges_old_tile_rows_into_one_frame():
+    s, g = _geom(-60.0)
+    rows = _tile_rows(s, g)
+    out = dp.detection_inputs(rows, "frame")
+    assert len(out) == 1
+    f = out[0]
+    assert (f["tile_x"], f["tile_y"], f["tile_w"], f["tile_h"]) == (0, 0, W, H)
+    whole = s.tile_footprint_geom(g, 0, 0, W, H, (LAT, LON))
+    for k in ("nw", "ne", "se", "sw"):
+        assert haversine_m(f[f"fp_{k}_lat"], f[f"fp_{k}_lon"], *whole[k]) < 0.01
+
+
+def test_tiles_mode_splits_a_frame_row_with_consistent_footprints():
+    s, g = _geom(-60.0)
+    frame = _row(s.tile_footprint_geom(g, 0, 0, W, H, (LAT, LON)), 0, 0, W, H)
+    tiles = dp.detection_inputs([frame], "tiles")
+    assert len(tiles) == len(_tile_rows(s, g))
+    t = tiles[5]
+    truth = s.tile_footprint_geom(g, t["tile_x"], t["tile_y"], t["tile_w"], t["tile_h"], (LAT, LON))
+    for k in ("nw", "ne", "se", "sw"):
+        assert haversine_m(t[f"fp_{k}_lat"], t[f"fp_{k}_lon"], *truth[k]) < 0.05
+
+
+def test_frame_mode_box_in_horizon_frame_is_placed_through_its_tile():
+    """A frame that reaches the horizon is indexed as tiles; frame-mode boxes use the tile."""
+    s, g = _geom(-20.0)
+    rows = _tile_rows(s, g)
+    frame = dp.detection_inputs(rows, "frame")[0]
+    assert frame.get("_geo_tiles")
+    det = dp.Detection(det_id="d", parent_path=frame["parent_path"], tile_x=0, tile_y=0,
+                       tile_w=W, tile_h=H, bbox_tile=[1900, 1800, 1940, 1840],
+                       bbox_frame=[1900, 1800, 1940, 1840], label="car", confidence=0.5,
+                       geo_tiles=frame["_geo_tiles"],
+                       **{k: frame[k] for k in dp._FP_KEYS})
+    got = dp.geolocate_detection(det)
+    truth = g.pixel_to_lat_lon([[1920, 1820]])[0]
+    assert haversine_m(truth[0], truth[1], *got) < 0.5
+
+
+def test_local_detector_stage_builds_frame_detections(tmp_path, monkeypatch):
+    img = np.zeros((H // 4, W // 4, 3), np.uint8)
+    p = tmp_path / "f.jpg"; cv2.imwrite(str(p), img)
+
+    class Stub:
+        name, last_ms = "stub", 1.0
+        def detect(self, im, classes, threshold):
+            assert im.shape[:2] == img.shape[:2] and classes == ["car"]
+            return [{"bbox": [10, 20, 40, 50], "score": 0.7, "label": "car"}]
+
+    import ai.detectors as d
+    monkeypatch.setattr(d, "get_detector", lambda: Stub())
+    rec = {"parent_path": str(p), "tile_x": 0, "tile_y": 0, "tile_w": W // 4, "tile_h": H // 4,
+           **{k: 0.0 for k in dp._FP_KEYS}}
+    out = dp.run_local_detector_stage([rec], ["car"], 0.25)
+    assert len(out) == 1 and out[0].bbox_frame == [10, 20, 40, 50] and out[0].label == "car"
+
+
+def test_box_nms_keeps_top_class_per_box():
+    from ai.detectors import box_nms
+    boxes = np.float32([[0, 0, 10, 10], [0, 0, 10, 10], [50, 50, 60, 60]])
+    scores = np.float32([0.4, 0.7, 0.3])
+    assert box_nms(boxes, scores, 0.5) == [1, 2]
+
+
+# ── detector-paced worker ─────────────────────────────────────────────────────
+
+def test_latest_frame_worker_skips_stale_frames():
+    from core.od_worker import LatestFrameWorker
+    w = LatestFrameWorker("t")
+    gate, done = threading.Event(), []
+
+    def job(k):
+        def f():
+            if k == "f0":
+                gate.wait(2)
+            done.append(k)
+        return f
+
+    w.submit("f0", job("f0"))
+    time.sleep(0.05)
+    for k in ("f1", "f2", "f3"):
+        w.submit(k, job(k))
+    gate.set()
+    assert w.wait_idle(3)
+    assert done == ["f0", "f3"] and w.skipped == 2
+
+
+# ── per-track VLM ─────────────────────────────────────────────────────────────
+
+class _StubVLM:
+    def __init__(self, answers):
+        self.answers, self.calls = answers, []
+    def load(self): pass
+    def p_yes(self, crop, q):
+        self.calls.append(q)
+        for k, v in self.answers.items():
+            if k in q:
+                return v
+        return 0.9
+    def describe(self, crop, prompt=None, max_new_tokens=40):
+        return "a red car"
+
+
+class _T:
+    def __init__(self, tid, parent, n=1):
+        d = dp.Detection(det_id=tid, parent_path=parent, tile_x=0, tile_y=0, tile_w=100, tile_h=100,
+                         bbox_tile=[10, 10, 30, 30], bbox_frame=[10, 10, 30, 30], label="car",
+                         confidence=0.6)
+        self.track_id, self.detections, self.best = tid, [d] * n, d
+
+
+def test_track_vlm_checks_each_track_once_and_rejects_attribute_mismatch(tmp_path, monkeypatch):
+    from config import settings
+    monkeypatch.setattr(settings, "OD_VERIFY", "track")
+    monkeypatch.setattr(settings, "TRACK_VLM_BACKEND", "local")
+    from ai.track_vlm import TrackVLMWorker
+    p = tmp_path / "f.jpg"; cv2.imwrite(str(p), np.full((100, 100, 3), 128, np.uint8))
+    stub = _StubVLM({"red?": 0.1})
+    results = {}
+    w = TrackVLMWorker(state={}, backend=stub, on_result=lambda k, r: results.__setitem__(k, r))
+
+    class P:  # params
+        object_classes, attributes = ["car"], ["red"]
+
+    assert w.submit_tracks([_T("a", str(p)), _T("b", str(p))], P) == 2
+    assert w.submit_tracks([_T("a", str(p))], P) == 0             # already queued / checked
+    t_end = time.time() + 5
+    while len(results) < 2 and time.time() < t_end:
+        time.sleep(0.02)
+    assert results["a"]["status"] == "rejected" and "attribute" in results["a"]["reason"]
+    assert results["a"]["attributes"] == {"red": 0.1}
+    assert any("Target: car" in q for q in stub.calls)
+
+
+def test_track_vlm_click_jumps_the_queue(tmp_path, monkeypatch):
+    from config import settings
+    monkeypatch.setattr(settings, "OD_VERIFY", "track")
+    monkeypatch.setattr(settings, "TRACK_VLM_BACKEND", "local")
+    from ai.track_vlm import TrackVLMWorker
+    p = tmp_path / "f.jpg"; cv2.imwrite(str(p), np.full((100, 100, 3), 128, np.uint8))
+    busy = threading.Event(); busy.set()                       # detector busy: track jobs wait
+    w = TrackVLMWorker(state={}, backend=_StubVLM({}), is_busy=busy.is_set)
+
+    class P:
+        object_classes, attributes = ["car"], []
+
+    w.submit_tracks([_T("a", str(p))], P)
+    res = w.describe("d1", str(p), [10, 10, 30, 30], timeout_s=5)
+    assert res["text"] == "a red car"
+    assert w.state["a"]["status"] == "queued"                  # still waiting for the detector
+    busy.clear()
+    t_end = time.time() + 5
+    while w.state["a"]["status"] == "queued" and time.time() < t_end:
+        time.sleep(0.02)
+    assert w.state["a"]["status"] == "confirmed"
+
+
+def test_crop_box_is_square_and_inside_the_frame():
+    from ai.track_vlm import crop_box
+    f = np.zeros((200, 300, 3), np.uint8)
+    c = crop_box(f, [280, 180, 300, 200], pad=0.2)
+    assert c.shape[0] == c.shape[1] == 28
+    c = crop_box(f, [0, 0, 4, 4], pad=0.2)
+    assert c.shape[:2] == (16, 16)
+
+
+# ── slim intent ───────────────────────────────────────────────────────────────
+
+def test_slim_intent_to_params():
+    from ai.intent import SlimIntent, slim_to_classified
+    q = slim_to_classified(SlimIntent(intent="object_detection", object_classes=["Storage_tank", "car", "car"],
+                                      canonical_label="Vehicle", attributes=["Red", "large"]), "x")
+    p = q.params
+    assert p.object_classes == ["storage tank", "car"] and p.canonical_label == "vehicle"
+    assert p.attributes == ["red", "large"] and p.colour_hint == "red" and p.size_qualifier == "large"
+    a = slim_to_classified(SlimIntent(intent="anomaly_detection", scene_context="olive grove"), "x").params
+    assert a.intent == "anomaly_detection" and a.clip_query == "olive grove"
+
+
+def test_keyword_fallback_splits_nouns_and_attributes():
+    from ai.intent import IntentClassifier
+    c = IntentClassifier(api_key=None, provider="none")
+    p = c.classify("Find all red cars").params
+    assert p.object_classes == ["car"] and p.attributes == ["red"]
+    assert c.cached("Find all red cars") is None                # fallback results are not cached

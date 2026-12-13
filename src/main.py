@@ -11,6 +11,7 @@ import json
 import uuid
 import shutil
 import time
+import threading
 from pathlib import Path
 from datetime import datetime
 from types import GeneratorType
@@ -28,7 +29,6 @@ from config import settings, MissionPaths
 from core.mission import MissionManager, Mission
 from core.spatial import SpatialEngine
 from core.database import TacticalDatabase
-from ai.clip import SearchLibrarian
 from ai.vlm import TacticalAnalyst
 from tools.ingest_telemetry import TAESimGenerator
 from core.video import SRTParser, VideoSampler, AdaptiveSampler, EmbeddedTelemetryParser, DJIProtobufParser
@@ -52,6 +52,10 @@ from ai.intent import (
 from ai.detection_pipeline import run_detection_pipeline, Track
 from ai.detection_session import commit_tracks, flush_to_map, stream_detect_and_commit
 from ai.query_handlers import handle_object_detection, handle_anomaly_query
+from ai.track_vlm import TrackVLMWorker
+from ai.detectors import get_detector, detector_busy
+from core.ingestion import needs_embeddings
+from core.od_worker import LatestFrameWorker
 from ui.styles import _CSS, _JS
 
 
@@ -99,7 +103,7 @@ intent_clf = IntentClassifier(
     api_key    = settings.OPENROUTER_API_KEY,
     model_name = getattr(settings, "INTENT_MODEL", None),
 )
-_search_lib: SearchLibrarian | None = None
+_search_lib = None          # CLIP, loaded only for anomaly missions (core/ingestion.needs_embeddings)
 
 # Video telemetry helpers (singletons — stateless, safe to reuse)
 _srt_parser      = SRTParser()
@@ -118,9 +122,74 @@ _motion_worker = MotionDetectionWorker()
 def _main_get_search_lib():          # rename locally to be unambiguous
     global _search_lib
     if _search_lib is None:
+        from ai.clip import SearchLibrarian
         logger.info("Loading CLIP model…")
         _search_lib = SearchLibrarian(settings.CLIP_MODEL)
     return _search_lib
+
+
+# ── Local OD pipeline: detector-paced stream worker + per-track VLM ──────────
+_od_worker = LatestFrameWorker("od")
+
+
+def _on_track_vlm_result(track_id: str, result: dict) -> None:
+    """A track was checked: update its records, refresh the map and panels."""
+    hide = bool(getattr(settings, "TRACK_VLM_HIDE_REJECTED", True))
+    dets = _state.get("detections", {})
+    for det_id, rec in list(dets.items()):
+        if rec.get("track_id") != track_id:
+            continue
+        if hide and result["status"] == "rejected":
+            dets.pop(det_id, None)
+            continue
+        rec["vlm_status"]     = result["status"]
+        rec["vlm_confidence"] = result.get("p_yes", 0.0)
+        rec["vlm_reason"]     = result.get("reason", "")
+        rec["vlm_attributes"] = result.get("attributes", {})
+        rec["confirmed"]      = result["status"] != "rejected"
+    _build_map()
+    paths = _state.get("mission_paths")
+    if paths:
+        _save_detections(paths.detections)
+    _state["_stream_updates_pending"] = True
+
+
+_state.setdefault("track_vlm", {})
+_track_vlm = TrackVLMWorker(
+    analyst   = analyst,
+    state     = _state["track_vlm"],
+    is_busy   = detector_busy,
+    on_result = _on_track_vlm_result,
+)
+
+
+def _od_params(definition: str):
+    """Mission definition -> ObjectDetectionParams (cached by the classifier), or None."""
+    if not definition:
+        return None
+    classified = intent_clf.classify(definition)
+    p = classified.params
+    return p if p.intent == "object_detection" else None
+
+
+def _prepare_mission(m: Mission | None) -> None:
+    """Mission setup (background): classify the definition once, load the detector and
+    encode the class names, load the local VLM.  Frames then pay only the image cost."""
+    if not m or not m.definition or "object_detection" not in (m.allowed_intents or []):
+        return
+
+    def _work():
+        try:
+            params = _od_params(m.definition)
+            if params is None:
+                return
+            if getattr(settings, "OD_DETECTOR", "omdet") == "omdet":
+                get_detector().prepare(params.object_classes)
+            _track_vlm.warm_up()
+        except Exception as exc:
+            logger.warning("Mission preparation failed: %s", exc)
+
+    threading.Thread(target=_work, name="mission-prepare", daemon=True).start()
 
 _init_services(db, analyst, _main_get_search_lib, spatial)   # ← pass the local one
 
@@ -198,6 +267,7 @@ def _activate_mission(mission: Mission) -> None:
         "det_crops":        {},   # id(Detection) → disk path of annotated crop
         "_stream_map_centered": False,
     })
+    _track_vlm.reset()                     # clears _state["track_vlm"] in place
 
     db.reconnect(str(paths.lancedb))
     db.initialize_table(vector_dim=settings.CLIP_DIM)
@@ -206,6 +276,7 @@ def _activate_mission(mission: Mission) -> None:
     mission_mgr.touch(mission.id)
     mission_mgr.set_last_active(mission.id)
     logger.info(f"Activated mission '{mission.name}' ({mission.id})")
+    _prepare_mission(mission)
 
 
 def _restore_state() -> None:
@@ -1188,6 +1259,9 @@ async def stream_start(request: Request):
         _state["_stream_intent_cache"]      = None
         _novelty_tracker.reset()
         _bg_worker.start()
+        _od_worker.clear()
+        _od_worker.reset_counters()
+        _track_vlm.reset()                    # new stream: new tracks, new checks
 
         mid = _state.get("mission_id")
         m   = mission_mgr.get(mid) if mid else None
@@ -1226,6 +1300,7 @@ def stream_stop():
     """Stop the live stream."""
     from starlette.responses import JSONResponse
     _bg_worker.stop()
+    _od_worker.clear()
     _motion_worker.stop()
     stream_mgr.stop()
     from core import confidence_stats as _cstats
@@ -1775,10 +1850,11 @@ async def mission_update(mission_id: str, request: Request):
     definition = (form.get("definition") or "").strip() or None
     mission_mgr.update(mission_id, name=name, allowed_intents=intents, definition=definition)
     # Keep live state in sync if this is the active mission
-    if mission_id == _state.get("mission_id") and definition is not None:
+    if mission_id == _state.get("mission_id") and (definition is not None or intents):
         m = mission_mgr.get(mission_id)
         if m:
             _state["mission_name"] = m.name
+            _prepare_mission(m)
     # Update live display name if it's the active mission
     if mission_id == _state.get("mission_id"):
         if name:
@@ -1885,15 +1961,17 @@ def _ingest_background(saved_images: list[str], meta_file: Path, meta: dict):
     try:
         db.initialize_table(vector_dim=settings.CLIP_DIM)
         sim   = SimD3Environment(str(meta_file))
-        lib   = _main_get_search_lib()
+        _m    = _get_active_mission()
+        embed = needs_embeddings(_m.allowed_intents if _m else [])
         total = len(sim.frame_names)
-        logger.info("Starting CLIP ingestion…")
+        logger.info("Starting ingestion (%s rows, CLIP %s)…",
+                    settings.OD_INPUT_MODE, "on" if embed else "off")
 
         def _on_frame(idx: int, name: str):
             _state["ingest_progress"] = f"frame {idx} of {total} — {name}"
 
-        tiles_ok, frames_failed = run_ingestion(sim, spatial, lib, db,
-                                                on_frame=_on_frame)
+        tiles_ok, frames_failed = run_ingestion(sim, spatial, _main_get_search_lib, db,
+                                                on_frame=_on_frame, embed=embed)
         logger.info(f"Ingestion done — {tiles_ok} tiles, {frames_failed} failed.")
 
         try:
@@ -1943,6 +2021,8 @@ def _ingest_background(saved_images: list[str], meta_file: Path, meta: dict):
                     if not _err and _tracks:
                         _new_det_ids = commit_tracks(_tracks, color)
                         flush_to_map(_new_det_ids, _tracks, color)
+                        if _classified.params.intent == "object_detection":
+                            _track_vlm.submit_tracks(_tracks, _classified.params)
 
                     snip = m.definition[:40] + (
                         "..." if len(m.definition) > 40 else ""
@@ -1961,7 +2041,7 @@ def _ingest_background(saved_images: list[str], meta_file: Path, meta: dict):
         # No separate post-ingestion tracking pass needed.
 
         _state["ingest_msg"] = (
-            f"Indexed {tiles_ok} tiles across {total_frames} frame(s). "
+            f"Indexed {total_frames} frame(s). "
             + (auto_summary if auto_summary else "Theater is ready — query below.")
         )
         _state["ingesting"]  = False   # signal poll to deliver the message
@@ -2315,6 +2395,7 @@ async def query(message: str):
 
     new_det_ids = commit_tracks(tracks, color)
     flush_to_map(new_det_ids, tracks, color)
+    _track_vlm.submit_tracks(tracks, params)
 
     dot_solid  = f'<span style="color:{color};font-size:13px">&#9679;</span>'
     dot_hollow = f'<span style="color:{color};font-size:13px">&#9675;</span>'
@@ -2322,13 +2403,15 @@ async def query(message: str):
     if tracks:
         n        = len(tracks)
         n_frames = len(set(d.parent_path for t in tracks for d in t.detections))
+        vlm_note = (" The VLM checks each track in the background."
+                    if _track_vlm.enabled else "")
         reply    = (
-            f"{dot_solid} {n} instance{'s' if n > 1 else ''} confirmed "
-            f"across {n_frames} frame(s). Query: <i>{message}</i>"
+            f"{dot_solid} {n} instance{'s' if n > 1 else ''} found "
+            f"across {n_frames} frame(s). Query: <i>{message}</i>.{vlm_note}"
         )
     else:
         reply = (
-            f"{dot_hollow} YOLO-World + VLM found no confirmed detections for: "
+            f"{dot_hollow} No detections for: "
             f"<i>{message}</i>. "
             f"Try a more specific query or check that imagery is uploaded."
         )
@@ -2372,12 +2455,50 @@ def images(det_id: str):
         f"LAT {det['lat']:.6f}  ·  LON {det['lon']:.6f}",
         Br(),
         f"GSD {det.get('gsd', '—')} cm/px  ·  Source: {det['source']}",
+        Br(),
+        _vlm_status_line(det),
         cls="det-meta", style="margin:0 12px 12px",
+    )
+    safe_id = det_id.replace(" ", "_")
+    ask = Div(
+        Button("Ask VLM", hx_post=f"/vlm_describe/{det_id}", hx_target=f"#vlm-{safe_id}",
+               hx_swap="innerHTML", hx_indicator=f"#vlm-wait-{safe_id}",
+               style=("margin:0 12px 8px;padding:5px 14px;background:var(--bg4);"
+                      "border:1px solid var(--border);border-radius:5px;cursor:pointer;"
+                      "font-size:11px;font-family:var(--font-mono);color:var(--text);")),
+        Span("asking the VLM… (local model: about 10–20 s)", id=f"vlm-wait-{safe_id}",
+             cls="htmx-indicator", style="font-size:11px;color:var(--text-dim,#888)"),
+        Div(id=f"vlm-{safe_id}", style="margin:0 12px 12px;font-size:12px"),
     )
     return (
 
-        Div(fv_widget, meta_div, cls="det-card"),
+        Div(fv_widget, meta_div, ask, cls="det-card"),
     )
+
+
+def _vlm_status_line(det: dict) -> str:
+    st = det.get("vlm_status", "")
+    if not st or st == "n/a":
+        return ""
+    if st in ("queued", "pending"):
+        return "VLM check: pending"
+    attrs = det.get("vlm_attributes") or {}
+    a = ("  ·  " + ", ".join(f"{k} {v:.2f}" for k, v in attrs.items())) if attrs else ""
+    return f"VLM check: {st} (P={det.get('vlm_confidence', 0.0):.2f}){a}"
+
+
+@rt("/vlm_describe/{det_id}", methods=["POST"])
+async def vlm_describe(det_id: str):
+    """On-click VLM: a one-sentence description of the clicked detection (jumps the queue)."""
+    det = _state["detections"].get(det_id)
+    if not det or not det.get("bbox"):
+        return P("Detection not found.", style="color:var(--danger)")
+    tx, ty = int(det.get("tile_x", 0)), int(det.get("tile_y", 0))
+    b = det["bbox"]
+    bbox_frame = [tx + b[0], ty + b[1], tx + b[2], ty + b[3]]
+    res = await run_in_threadpool(_track_vlm.describe, det_id, det["parent_path"], bbox_frame)
+    return Div(B("VLM: "), res.get("text", ""),
+               Span(f"  ({res.get('ms', 0) / 1000:.1f} s)", style="color:var(--text-dim,#888)"))
 
 
 @rt("/frame_view/{det_id}")
@@ -2396,7 +2517,20 @@ def frame_view(det_id: str, mode: str = "tile"):
 
     if mode == "frame" and parent_path:
         img = cv2.imread(parent_path)
-        if img is not None:
+        if img is not None and tw >= img.shape[1] and th >= img.shape[0]:
+            # frame mode: the "tile" is the whole frame, draw the box only
+            if bbox and len(bbox) == 4:
+                bx1 = tx+int(bbox[0]); by1 = ty+int(bbox[1])
+                bx2 = tx+int(bbox[2]); by2 = ty+int(bbox[3])
+                cv2.rectangle(img, (bx1,by1), (bx2,by2), (0,0,0), 10)
+                cv2.rectangle(img, (bx1,by1), (bx2,by2), (74,222,128), 6)
+            ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            if not ok:
+                return P("Failed to encode frame.", style="color:var(--danger);padding:12px")
+            _frame_img_cache[det_id] = buf.tobytes()
+            img_url = f"/frame_img/{det_id}"
+            other_mode, other_label = "tile", "Close-up"
+        elif img is not None:
             TILE_CLR = (180, 0, 255)
             overlay  = img.copy()
             cv2.rectangle(overlay, (tx, ty), (tx+tw, ty+th), TILE_CLR, -1)
@@ -2480,35 +2614,61 @@ def frame_view(det_id: str, mode: str = "tile"):
 # ─────────────────────────────────────────────────────────────────────────────
 
 # Wire stream callbacks
+def _index_stream_frame(jpeg_path, meta_entry: dict) -> int:
+    """Write one live frame to the index (temp JSON -> SimD3Environment -> run_ingestion).
+    CLIP only for anomaly missions.  Returns the rows written."""
+    paths_obj = _state.get("mission_paths")
+    tmp = paths_obj.uploads / f"_stmp_{jpeg_path.stem}.json"
+    try:
+        tmp.write_text(json.dumps({jpeg_path.name: meta_entry}))
+        from core.sim_provider import SimD3Environment
+        from core.ingestion   import run_ingestion
+        m = _get_active_mission()
+        rows, _ = run_ingestion(
+            SimD3Environment(str(tmp)), spatial, _main_get_search_lib, db,
+            embed=needs_embeddings(m.allowed_intents if m else []),
+        )
+    finally:
+        tmp.unlink(missing_ok=True)
+    _state['frame_count'] = _state.get('frame_count', 0) + 1
+    _state['tile_count']  = _state.get('tile_count',  0) + rows
+    _state['ingested']    = True
+    _state["stream_current_frame"] = str(jpeg_path)
+    return rows
+
+
 def _stream_on_frames(paths, lat, lon):
-    """Index a batch of new live frames into LanceDB (fixed GPS anchor, Path A)."""
+    """Path A (no telemetry): index each new frame at the fixed anchor pose, then hand
+    the newest one to the detector (it skips frames it cannot keep up with).
+    Positions are for display only: the pose is assumed, not measured."""
     import cv2 as _cv2
-    paths_obj = _state.get('mission_paths')
-    if not paths_obj:
+    if not _state.get('mission_paths'):
         return
-    meta = {}
+    alt = float(getattr(settings, "STREAM_ANCHOR_ALT_M", 80.0))
+    newest = None
     for p in paths:
         img = _cv2.imread(str(p))
-        if img is not None:
-            h, w = img.shape[:2]
-            meta[p.name] = {
-                "full_path": str(p), "lat": lat, "lon": lon, "z": 80.0,
-                "gimbal_pitch": -90.0, "gimbal_yaw": 0.0, "gimbal_roll": 0.0,
-                "img_w_px": w, "img_h_px": h,
-            }
-    if not meta:
-        return
-    meta_file = paths_obj.uploads / 'live_meta.json'
-    meta_file.write_text(json.dumps(meta))
-    from core.sim_provider import SimD3Environment
-    from core.ingestion   import run_ingestion
-    tiles_ok, _ = run_ingestion(
-        SimD3Environment(str(meta_file)), spatial, _main_get_search_lib(), db,
-    )
-    _state['frame_count'] = _state.get('frame_count', 0) + len(paths)
-    _state['tile_count']  = _state.get('tile_count',  0) + tiles_ok
-    _state['ingested']    = True
-    logger.info('Stream (anchor): %d tiles from %d frames', tiles_ok, len(paths))
+        if img is None:
+            continue
+        h, w = img.shape[:2]
+        meta = {
+            "full_path": str(p), "lat": lat, "lon": lon, "z": alt,
+            "gimbal_pitch": -90.0, "gimbal_yaw": 0.0, "gimbal_roll": 0.0,
+            "img_w_px": w, "img_h_px": h,
+        }
+        # frame time from the ffmpeg sequence number (one frame per sampling interval)
+        try:
+            idx = int(p.stem.rsplit("_", 1)[-1])
+        except ValueError:
+            idx = _state.get('frame_count', 0)
+        _state.setdefault("frame_timestamps", {})[p.name] = \
+            idx * float(settings.VIDEO_SAMPLE_INTERVAL_SEC) * 1000.0
+        _index_stream_frame(p, meta)
+        newest = p
+    if newest is not None:
+        _od_worker.submit(newest.name, lambda _p=newest, _la=lat, _lo=lon:
+                          _stream_detect_frame(_p, _la, _lo))
+    logger.info('Stream (anchor): %d frame(s) indexed', len(paths))
 
 
 def _get_active_track_positions() -> list[tuple[float, float]]:
@@ -2566,40 +2726,25 @@ def _bg_detect_callback(
 
 def _stream_on_frame_telem(jpeg_path, srt_frame):
     """
-    True near-real-time per-frame callback (Path B — djmd telemetry present).
+    Path B (djmd telemetry): called once per sampled frame, in temporal order.
 
-    Called once per frame in strict temporal order.  Each call:
-      1. CLIP-indexes the frame → LanceDB
-      2. Registers timestamp → _state["frame_timestamps"]  (fixes tracking)
-      3. Classifies tiles by novelty (foreground vs background)
-      4. Runs detection on foreground tiles only (Phase 2)
-      5. Queues background tiles for deferred detection
-      6. Accumulates confirmed detections → _state["stream_confirmed"]
-      7. Re-runs track_stage on full accumulated history
-      8. Throttled map + detections.json rebuild
+      1. registers the frame timestamp (tracking, timeline)
+      2. indexes the frame (one whole-frame row; CLIP only for anomaly missions)
+      3. hands the frame to the detector worker, which always takes the newest
+         frame when it is free (_stream_detect_frame)
     """
     import cv2 as _cv2
-    import time as _time
-    from pathlib import Path as _Path
 
-    _MAP_INTERVAL_S = 10.0    # minimum seconds between map rebuilds
-
-    paths_obj = _state.get('mission_paths')
-    if not paths_obj:
+    if not _state.get('mission_paths'):
         return
-
-    # ── read frame ─────────────────────────────────────────────────────────────
     img = _cv2.imread(str(jpeg_path))
     if img is None:
         logger.warning("stream frame unreadable: %s", jpeg_path.name)
         return
     h, w = img.shape[:2]
 
-    # __ register timestamp for timeline and tracking ___________________________
-    abs_ts_ms = srt_frame.timestamp_ms
-    _state.setdefault("frame_timestamps", {})[jpeg_path.name] = abs_ts_ms
+    _state.setdefault("frame_timestamps", {})[jpeg_path.name] = srt_frame.timestamp_ms
 
-    # ── update map centre on first GPS fix ─────────────────────────────────────
     if not _state.get("_stream_map_centered") and srt_frame.lat and srt_frame.lon:
         _state["map_center"]        = [srt_frame.lat, srt_frame.lon]
         _state["map_zoom"]          = 16
@@ -2607,151 +2752,104 @@ def _stream_on_frame_telem(jpeg_path, srt_frame):
         _build_map()                                  # show the stream's area now,
         _state["_stream_updates_pending"] = True      # not at the next throttled rebuild
 
-    # ── CLIP-index single frame (temp JSON → SimD3Environment → run_ingestion) ─
     meta_entry = _srt_parser.to_meta_entry(srt_frame, jpeg_path, w, h)
-    tmp = paths_obj.uploads / f"_stmp_{jpeg_path.stem}.json"
-    try:
-        tmp.write_text(json.dumps({jpeg_path.name: meta_entry}))
-        from core.sim_provider import SimD3Environment
-        from core.ingestion   import run_ingestion
-        tiles_ok, _ = run_ingestion(
-            SimD3Environment(str(tmp)), spatial, _main_get_search_lib(), db,
-        )
-    finally:
-        tmp.unlink(missing_ok=True)
+    rows = _index_stream_frame(jpeg_path, meta_entry)
+    _state["mean_alt_m"] = float(meta_entry.get("z") or _state.get("mean_alt_m", 80.0))
+    logger.info("Stream indexed: %s | %d row(s) | ts=%.1fs",
+                jpeg_path.name, rows, srt_frame.timestamp_ms / 1000.0)
 
-    _state['frame_count'] = _state.get('frame_count', 0) + 1
-    _state['tile_count']  = _state.get('tile_count',  0) + tiles_ok
-    _state['ingested']    = True
-    _state["mean_alt_m"]  = float(meta_entry.get("z") or _state.get("mean_alt_m", 80.0))
-    # Track current frame so the Video panel can display it
-    _state["stream_current_frame"] = str(jpeg_path)
+    _od_worker.submit(jpeg_path.name, lambda _p=jpeg_path, _la=srt_frame.lat, _lo=srt_frame.lon:
+                      _stream_detect_frame(_p, _la, _lo))
 
-    logger.info(
-        "Stream indexed: %s | %d tile(s) | ts=%.1fs",
-        jpeg_path.name, tiles_ok, srt_frame.timestamp_ms / 1000.0,
-    )
 
-    # ── per-frame detection (only when mission has a definition) ───────────────
+def _stream_detect_frame(jpeg_path, drone_lat: float, drone_lon: float) -> None:
+    """Detect -> track -> commit for one stream frame (runs on the detector worker).
+
+    frame mode: the whole frame in one detector call.
+    tiles mode: tile novelty splits the tiles into new (now) and seen (background).
+    New tracks are queued for the VLM check.
+    """
+    import time as _time
+    _MAP_INTERVAL_S = 10.0    # minimum seconds between map rebuilds
+
     mid = _state.get('mission_id')
     m   = mission_mgr.get(mid) if mid else None
-    if not (m and m.definition):
+    if not (m and m.definition and "object_detection" in (m.allowed_intents or [])):
+        return
+    params = _od_params(m.definition)
+    if params is None:
+        return
+    frame_rows = db.get_tiles_for_frame(str(jpeg_path))
+    if not frame_rows:
         return
 
-    frame_tiles = db.get_tiles_for_frame(str(jpeg_path))
-    if not frame_tiles:
-        return
+    from ai.detection_pipeline import detection_inputs
+    inputs       = detection_inputs(frame_rows)
+    color        = _MARKER_COLORS[_state.get('query_color_idx', 0) % len(_MARKER_COLORS)]
+    actual_alt_m = _state.get("mean_alt_m", 100.0)
 
-    color = _MARKER_COLORS[_state.get('query_color_idx', 0) % len(_MARKER_COLORS)]
-
-    try:
-        from ai.detection_pipeline import (
-            run_detector_stage, cross_tile_nms,
-            sam_refine_stage, vlm_verify_stage,
-            geolocate_stage, track_stage,
-        )
-        # Phase 1: intent caching — classify once per stream session, not per frame
-        _cache = _state.get("_stream_intent_cache")
-        if _cache and _cache.get("definition") == m.definition:
-            _classified = _cache["classified"]
+    if settings.OD_INPUT_MODE == "tiles":
+        t0 = inputs[0]
+        if t0.get("fp_nw_lat") and t0.get("fp_ne_lat"):
+            from core.geo import haversine_m as _hav
+            tile_w_m = _hav(t0["fp_nw_lat"], t0["fp_nw_lon"], t0["fp_ne_lat"], t0["fp_ne_lon"])
         else:
-            _classified = intent_clf.classify(m.definition)
-            _state["_stream_intent_cache"] = {
-                "definition": m.definition,
-                "classified": _classified,
-            }
-        params       = _classified.params
-        actual_alt_m = _state.get("mean_alt_m", 100.0)
-
-        # Phase 2: tile novelty — split into foreground (novel) vs background (seen)
-        # Adaptive threshold: compute tile width from footprint, feed drone position
-        if frame_tiles:
-            t0 = frame_tiles[0]
-            nw_lat = t0.get("fp_nw_lat", 0.0)
-            nw_lon = t0.get("fp_nw_lon", 0.0)
-            ne_lat = t0.get("fp_ne_lat", 0.0)
-            ne_lon = t0.get("fp_ne_lon", 0.0)
-            if nw_lat and ne_lat:
-                from core.geo import haversine_m as _hav
-                tile_w_m = _hav(nw_lat, nw_lon, ne_lat, ne_lon)
-            else:
-                tile_w_m = 0.0
-            _novelty_tracker.update_threshold(
-                srt_frame.lat, srt_frame.lon, tile_width_m=tile_w_m,
-            )
-        track_positions = _get_active_track_positions()
+            tile_w_m = 0.0
+        _novelty_tracker.update_threshold(drone_lat, drone_lon, tile_width_m=tile_w_m)
         foreground, background = _novelty_tracker.classify_tiles(
-            frame_tiles, track_positions=track_positions,
+            inputs, track_positions=_get_active_track_positions(),
         )
-
-        logger.info(
-            "Stream detect: %s | %d fg + %d bg tiles | %s",
-            jpeg_path.name, len(foreground), len(background),
-            params.object_classes,
-        )
-
-        # Queue background tiles for deferred processing
+        logger.info("Stream detect: %s | %d new + %d seen tiles | %s",
+                    jpeg_path.name, len(foreground), len(background), params.object_classes)
         if background:
             _bg_worker.enqueue(
                 background,
                 lambda tiles, _p=params, _d=m.definition, _c=color, _a=actual_alt_m:
                     _bg_detect_callback(tiles, _p, _d, _c, _a),
             )
-
-        # Mark foreground tiles as processed so they become "seen" next frame
         _novelty_tracker.mark_processed(foreground)
-
-        if not foreground:
+        inputs = foreground
+        if not inputs:
             return
 
-        all_tracks, new_det_ids = stream_detect_and_commit(
-            tiles        = foreground,
-            params       = params,
-            definition   = m.definition,
-            color        = color,
-            actual_alt_m = actual_alt_m,
-            analyst      = analyst,
+    all_tracks, new_det_ids = stream_detect_and_commit(
+        tiles        = inputs,
+        params       = params,
+        definition   = m.definition,
+        color        = color,
+        actual_alt_m = actual_alt_m,
+        analyst      = analyst,
+    )
+    if not all_tracks:
+        return
+    _track_vlm.submit_tracks(all_tracks, params)
+
+    _recenter_on_detections(new_det_ids)
+
+    multi = [t for t in all_tracks if len(t.detections) > 1]
+    if multi:
+        ts_str  = datetime.now().strftime("%H:%M")
+        entries = ", ".join(
+            f"{t.label} ({t.speed_ms:.1f} m/s, {len(t.detections)} frames)"
+            for t in sorted(multi, key=lambda t: -len(t.detections))[:3]
+        )
+        _state.setdefault("stream_chat_queue", []).append(
+            f'<div class="msg sys"><span class="msg-time">{ts_str}</span>'
+            f'<div class="msg-bubble">📡 Streaming detection: {entries}</div></div>'
         )
 
-        if not all_tracks:
-            return
+    now = _time.time()
+    if now - _state.get("_stream_map_ts", 0.0) >= _MAP_INTERVAL_S:
+        _state["_stream_map_ts"] = now
+        _save_tracks(all_tracks, color)
+        _build_map()
+        p2 = _state.get("mission_paths")
+        if p2:
+            _save_detections(p2.detections)
+        _state["_stream_updates_pending"] = True
+        logger.info("Stream map updated: %d track(s) | %d detection(s) | detector skipped %d frame(s)",
+                    len(all_tracks), len(_state["detections"]), _od_worker.skipped)
 
-        # Auto-zoom map to detection area (unconditional — not throttled)
-        _recenter_on_detections(new_det_ids)
-
-        # Queue a chat notification for new multi-frame tracks
-        multi = [t for t in all_tracks if len(t.detections) > 1]
-        if multi:
-            ts_str  = datetime.now().strftime("%H:%M")
-            entries = ", ".join(
-                f"{t.label} ({t.speed_ms:.1f} m/s, {len(t.detections)} frames)"
-                for t in sorted(multi, key=lambda t: -len(t.detections))[:3]
-            )
-            chat_html = (
-                f'<div class="msg sys">'
-                f'<span class="msg-time">{ts_str}</span>'
-                f'<div class="msg-bubble">📡 Streaming detection: {entries}</div>'
-                f'</div>'
-            )
-            _state.setdefault("stream_chat_queue", []).append(chat_html)
-
-        # ── throttled map rebuild ──────────────────────────────────────────────────
-        now = _time.time()
-        if now - _state.get("_stream_map_ts", 0.0) >= _MAP_INTERVAL_S:
-            _state["_stream_map_ts"] = now
-            _save_tracks(all_tracks, color)
-            _build_map()
-            p2 = _state.get("mission_paths")
-            if p2:
-                _save_detections(p2.detections)
-            _state["_stream_updates_pending"] = True
-            logger.info(
-                "Stream map updated: %d track(s) | %d total detection(s)",
-                len(all_tracks), len(_state["detections"]),
-            )
-
-    except Exception as exc:
-        logger.error("Stream frame error (%s): %s", jpeg_path.name, exc, exc_info=True)
 
 def _stream_on_analyse():
     """
@@ -2782,4 +2880,4 @@ stream_mgr.init(_stream_on_frames, _stream_on_analyse, _stream_on_frame_telem)
 _startup()
 _PORT = int(os.environ.get("PORT", 8000))
 logger.info(f"Starting TAE on port {_PORT}")
-serve(host="0.0.0.0", port=_PORT)
+serve(host="0.0.0.0", port=_PORT)

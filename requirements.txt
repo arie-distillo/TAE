@@ -4,7 +4,7 @@
 torch
 torchvision
 
-# CLIP (OpenAI) — requires git
+# CLIP (OpenAI) — requires git; used only by anomaly-detection missions
 git+https://github.com/openai/CLIP.git
 ftfy
 regex
@@ -40,6 +40,7 @@ python-dotenv
 exifread==3.0.0
 drongo-geo>=0.2,<0.3    # georeferencing (mistabra-labs/drongo); for drongo development: pip install -e ../drongo
 
-# ── Transformers (VLM support) ────────────────────────────────────────────────
-transformers>=4.45.0
+# ── Transformers: local detector (OmDet-Turbo) and local VLM (Qwen3-VL-2B) ───
+transformers>=4.57.0     # Qwen3-VL needs 4.57+; OmDet-Turbo 4.45+
+timm                     # OmDet-Turbo's Swin backbone
 accelerate

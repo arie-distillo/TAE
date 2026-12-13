@@ -1,17 +1,18 @@
 """
 core/ingestion.py
 -----------------
-Theater ingestion pipeline — two stages:
+Theater ingestion — writes the frame index (LanceDB) that detection reads.
 
-Stage 1 — CLIP tile encoding  (object_search)
-  Always runs.  Slices each frame into 640px tiles, encodes with CLIP,
-  stores vectors + footprints in LanceDB.  Identical to the original pipeline.
+Stage 1 — frame index
+  One row per frame (OD_INPUT_MODE=frame) or per 640 px tile (tiles), with the
+  ground footprint of the row's pixel corners (drongo).  A CLIP embedding is
+  computed only when `embed` is True — i.e. for missions that allow
+  anomaly_detection, whose query handler retrieves frames by CLIP similarity.
+  Object detection does not use CLIP; other rows carry a zero vector.
 
 Stage 2 — SAM2 frame segmentation  (anomaly_detection)
   Runs only when "anomaly_detection" is in the mission's allowed_intents
-  AND a segmentation model is available.  Runs SAM2 on the full frame
-  (not tiles) to produce region masks, encodes each region with CLIP,
-  stores results in the mission's SegmentStore (SQLite).
+  AND a segmentation model is available.
 
 Both stages are idempotent: frames already processed are skipped.
 """
@@ -70,9 +71,27 @@ def _iter_tiles(img: np.ndarray, tile_size: int, overlap: int):
             yield img[y:y2, x:x2], x, y, x2 - x, y2 - y
 
 
+def _corners_on_ground(geom, fw: int, fh: int) -> bool:
+    """True when the four frame corners project to ground within OD_MAX_GROUND_RANGE_M."""
+    r = float(getattr(settings, "OD_MAX_GROUND_RANGE_M", 3000.0))
+    try:
+        en = np.asarray(geom.pixel_to_en([[0, 0], [fw, 0], [fw, fh], [0, fh]]), float)
+    except Exception:
+        return False
+    if not np.all(np.isfinite(en)):
+        return False
+    d = np.linalg.norm(en[:, :2] - np.asarray(geom.camera_enu_m[:2], float), axis=1)
+    return bool(np.all(d <= r))
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Stage 1 — CLIP tile encoding
 # ─────────────────────────────────────────────────────────────────────────────
+
+def needs_embeddings(allowed_intents) -> bool:
+    """CLIP vectors are read only by the anomaly query handler."""
+    return "anomaly_detection" in (allowed_intents or [])
+
 
 def run_ingestion(
     sim,
@@ -82,15 +101,26 @@ def run_ingestion(
     tile_size:    int           = TILE_SIZE,
     tile_overlap: int           = TILE_OVERLAP,
     on_frame      = None,
+    embed:        bool          = False,
+    mode:         str | None    = None,
 ) -> tuple[int, int]:
     """
-    Stage 1: slice every frame into tiles, encode with CLIP, write to LanceDB.
+    Stage 1: write each frame to the index — one whole-frame row (mode "frame")
+    or one row per tile ("tiles"); CLIP-encode the rows only when `embed`.
 
-    Returns (tiles_ok, frames_failed).
+    search_lib may be a callable returning the CLIP librarian, so CLIP is loaded
+    only when needed.  Returns (rows_ok, frames_failed).
     Idempotent: frames already in DB (matched by parent_path) are skipped.
     """
+    mode = (mode or getattr(settings, "OD_INPUT_MODE", "frame")).lower()
+    dim  = int(getattr(settings, "CLIP_DIM", 512))
+    lib  = None
+    if embed:
+        lib = search_lib() if callable(search_lib) and not hasattr(search_lib, "encode_image") \
+            else search_lib
     logger.info(
-        f"=== Stage 1 start | tile_size={tile_size}px overlap={tile_overlap}px ==="
+        f"=== Stage 1 start | mode={mode} | embed={embed} | "
+        f"tile_size={tile_size}px overlap={tile_overlap}px ==="
     )
 
     # Build set of already-indexed parent paths — DB is the source of truth
@@ -134,14 +164,25 @@ def run_ingestion(
             )
 
             rows: list[dict] = []
-            for tile_img, tx, ty, tw, th in _iter_tiles(img_cv2, tile_size, tile_overlap):
-                vector   = search_lib.encode_image(tile_img)
+            # One whole-frame row needs all four frame corners on the ground: the
+            # pixel -> ground homography is fitted to them.  A frame that sees the
+            # horizon (or ground beyond OD_MAX_GROUND_RANGE_M) keeps tile rows; the
+            # detector still runs on the whole frame and each box is placed through
+            # the tile that contains it (ai/detection_pipeline.detection_inputs).
+            whole = mode == "frame" and (geom is None or _corners_on_ground(geom, fw, fh))
+            if mode == "frame" and not whole:
+                logger.info(f"[{frame_idx+1}] {frame_name} | frame reaches the horizon — tile rows")
+            pieces = ([(img_cv2, 0, 0, fw, fh)] if whole
+                      else _iter_tiles(img_cv2, tile_size, tile_overlap))
+            for tile_img, tx, ty, tw, th in pieces:
+                vector   = lib.encode_image(tile_img) if lib is not None else np.zeros(dim, np.float32)
                 tile_fp  = (spatial.tile_footprint_geom(
                                 geom, tx, ty, tw, th,
                                 (float(telemetry["lat"]), float(telemetry["lon"])))
                             if geom is not None else
                             _tile_footprint(frame_fp, tx, ty, tw, th, fw, fh))
-                tile_fname = f"{parent_path.stem}_t{tx}_{ty}.jpg"
+                tile_fname = (f"{parent_path.stem}_frame.jpg" if whole
+                              else f"{parent_path.stem}_t{tx}_{ty}.jpg")
 
                 rows.append({
                     "vector":      vector.tolist() if hasattr(vector, "tolist") else vector,
@@ -169,7 +210,7 @@ def run_ingestion(
             db.add_observations_batch(rows)
             tiles_ok += len(rows)
             logger.info(
-                f"[{frame_idx+1}] {frame_name} | ✓ {len(rows)} tiles → LanceDB"
+                f"[{frame_idx+1}] {frame_name} | ✓ {len(rows)} row(s) → LanceDB"
             )
 
         except Exception:

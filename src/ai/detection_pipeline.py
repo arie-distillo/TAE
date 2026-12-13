@@ -1,21 +1,22 @@
 """
-ai/detection_pipeline.py — TAE object detection pipeline (v2)
-==============================================================
-Six-stage pipeline for `object_detection` queries.
+ai/detection_pipeline.py — TAE object detection pipeline
+========================================================
+Stages (docs/od-pipeline-design.md):
 
-YOLO-World API notes (zsxkib/yolo-world model schema confirmed):
-  Input:  input_media (URI), class_names (str), score_thr (float),
-          nms_thr (float), max_num_boxes (int)
-  Output: single image URI — NOT structured JSON
-  Boxes:  emitted to stdout → available in pred.logs
+  0. inputs      detection_inputs(): index rows -> whole frames (OD_INPUT_MODE=frame)
+                 or 640 px tiles (tiles)
+  1. detector    run_detector_stage(): local OmDet-Turbo (OD_DETECTOR=omdet) or
+                 Grounding DINO on Replicate (gdino_replicate)
+  2. NMS         cross_tile_nms() + minimum box size
+  3. verify      OD_VERIFY=track: none here; the VLM checks each new track later
+                 (ai/track_vlm.py).  OD_VERIFY=detection: the old per-detection
+                 remote VLM batch (vlm_verify_stage)
+  4. geolocate   pixel -> ground through the plane homography of the tile footprint
+  5. track       velocity-aware nearest-neighbour tracker (track_stage)
 
-Submission strategy: ALL tiles submitted at once (non-blocking
-predictions.create), then polled together every 2 s in one shared
-loop. No ThreadPoolExecutor blocking per prediction.
-
-CLIP pre-filter: easy/medium queries select top-30% tiles by
-CLIP cosine similarity before YOLO. Hard queries use all tiles.
-Imported from core.services to avoid circular imports with main.py.
+detect_candidates() runs stages 1-4 and is shared by the query, auto-analysis
+and streaming paths.  The CLIP tile pre-filter is gone: with one detector call per
+frame there is nothing to pre-filter.
 """
 
 from __future__ import annotations
@@ -92,6 +93,8 @@ class Detection:
     vlm_confidence:  float  = 0.0       # 0–1 score from VLM (confirmed detections only)
     vlm_reason:      str    = ""        # brief confirmation rationale (confirmed only)
     canonical_label: str   = ""   # intent-level generic label; used by track_stage for grouping
+    geo_tiles:   list   = field(default=None, repr=False)  # frame mode, frame indexed as tiles:
+    #                                                        each box is placed through its tile
 
 
 
@@ -251,6 +254,7 @@ def _parse_detector_output(output, tile):
                 fp_se_lon   = tile.get("fp_se_lon", 0.0),
                 fp_sw_lat   = tile.get("fp_sw_lat", 0.0),
                 fp_sw_lon   = tile.get("fp_sw_lon", 0.0),
+                geo_tiles   = tile.get("_geo_tiles"),
             ))
         except Exception as exc:
             logger.debug("Bad detection item %s: %s", item, exc)
@@ -346,6 +350,46 @@ def _run_detector_on_tile(tile, query_str, box_threshold, client, model_version,
             pass
 
 
+def _tile_from_frame(frame: np.ndarray, tile: dict):
+    x, y, w, h = tile["tile_x"], tile["tile_y"], tile["tile_w"], tile["tile_h"]
+    return frame[y: y + h, x: x + w]
+
+
+def run_local_detector_stage(tiles, classes, confidence):
+    """Stage 1 with the local detector (ai/detectors.py), one call per input.
+
+    Inputs are processed in order; each parent frame is read from disk once.
+    Returns Detection objects with tile-local and frame boxes, like the
+    Grounding DINO path.
+    """
+    from ai.detectors import get_detector
+    det = get_detector()
+    raw: list = []
+    frame_cache: dict[str, np.ndarray | None] = {}
+    t0 = time.perf_counter()
+    for tile in tiles:
+        parent = tile.get("parent_path", "")
+        if parent not in frame_cache:
+            frame_cache.clear()                     # tiles come grouped by frame
+            frame_cache[parent] = cv2.imread(parent) if parent and Path(parent).exists() else None
+        frame = frame_cache[parent]
+        if frame is None:
+            continue
+        img = _tile_from_frame(frame, tile)
+        boxes = det.detect(img, classes, threshold=confidence)
+        out = {"detections": [{"bbox": b["bbox"], "confidence": b["score"], "label": b["label"]}
+                              for b in boxes]}
+        dets = _parse_detector_output(out, tile)
+        if dets:
+            logger.info("Detector | %s tile(%d,%d %dx%d) -> %d det(s) in %.0f ms",
+                        Path(parent).name, tile.get("tile_x", 0), tile.get("tile_y", 0),
+                        tile.get("tile_w", 0), tile.get("tile_h", 0), len(dets), det.last_ms)
+        raw.extend(dets)
+    logger.info("Detector stage (%s): %d input(s) -> %d raw detection(s) in %.1f s | classes=%s thr=%.2f",
+                det.name, len(tiles), len(raw), time.perf_counter() - t0, classes, confidence)
+    return raw
+
+
 def run_detector_stage(tiles, classes, confidence, api_key, model_version, timeout_s=180):
     """
     Run Grounding DINO on all tiles in parallel using ThreadPoolExecutor.
@@ -360,6 +404,9 @@ def run_detector_stage(tiles, classes, confidence, api_key, model_version, timeo
       box_threshold  — detection confidence threshold
       text_threshold — text matching threshold (same value as box_threshold)
     """
+    if getattr(settings, "OD_DETECTOR", "omdet") == "omdet":
+        return run_local_detector_stage(tiles, classes, confidence)
+
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from concurrent.futures import TimeoutError as FuturesTimeout
     import replicate
@@ -683,26 +730,97 @@ def _bilinear(nw, ne, sw, se, u, v):
             top_lon + v * (bot_lon - top_lon))
 
 
+def _local_en(lat, lon, lat0, lon0):
+    return ((lon - lon0) * _m_per_deg_lon(lat0), (lat - lat0) * _M_PER_DEG_LAT)
+
+
+def footprint_homography(tile: dict):
+    """Homography from tile pixels to local east/north metres (origin at the nw corner),
+    or None when the footprint is degenerate.
+
+    The four footprint corners are the ground points of the tile's pixel corners
+    (drongo projection at ingestion).  On flat ground the pixel -> ground map of a
+    pinhole camera is exactly a plane homography, so four corners fix it; bilinear
+    interpolation is exact only for a nadir view and bends oblique frames.
+    """
+    tw, th = max(1, int(tile["tile_w"])), max(1, int(tile["tile_h"]))
+    lat0, lon0 = tile["fp_nw_lat"], tile["fp_nw_lon"]
+    corners = [(tile["fp_nw_lat"], tile["fp_nw_lon"]), (tile["fp_ne_lat"], tile["fp_ne_lon"]),
+               (tile["fp_se_lat"], tile["fp_se_lon"]), (tile["fp_sw_lat"], tile["fp_sw_lon"])]
+    dst = np.float32([_local_en(la, lo, lat0, lon0) for la, lo in corners])
+    if not np.all(np.isfinite(dst)):
+        return None
+    a, b = dst[2] - dst[0], dst[3] - dst[1]
+    area = 0.5 * abs(float(a[0] * b[1] - a[1] * b[0]))
+    if area < 1e-3:                       # collapsed footprint (no ground in range)
+        return None
+    src = np.float32([[0, 0], [tw, 0], [tw, th], [0, th]])
+    try:
+        return cv2.getPerspectiveTransform(src, dst), lat0, lon0
+    except cv2.error:
+        return None
+
+
+def pixel_to_geo(tile: dict, u: float, v: float) -> tuple[float, float]:
+    """(lat, lon) of tile pixel (u, v): plane homography, bilinear as the fallback."""
+    hom = footprint_homography(tile)
+    if hom is not None:
+        H, lat0, lon0 = hom
+        p = H @ np.array([u, v, 1.0])
+        if abs(p[2]) > 1e-12:
+            e, n = p[0] / p[2], p[1] / p[2]
+            return lat0 + n / _M_PER_DEG_LAT, lon0 + e / _m_per_deg_lon(lat0)
+    tw, th = max(1, tile["tile_w"]), max(1, tile["tile_h"])
+    return _bilinear(
+        (tile["fp_nw_lat"], tile["fp_nw_lon"]), (tile["fp_ne_lat"], tile["fp_ne_lon"]),
+        (tile["fp_sw_lat"], tile["fp_sw_lon"]), (tile["fp_se_lat"], tile["fp_se_lon"]),
+        max(0.0, min(1.0, u / tw)), max(0.0, min(1.0, v / th)),
+    )
+
+
+def _geolocate_via_tiles(det, u: float, v: float):
+    """Frame-mode box in a frame indexed as tiles: use the tile that contains it
+    (nearest tile centre among those with a usable footprint)."""
+    fx, fy = det.tile_x + u, det.tile_y + v
+    best, best_d = None, float("inf")
+    for t in det.geo_tiles:
+        x1, y1 = int(t["tile_x"]), int(t["tile_y"])
+        x2, y2 = x1 + int(t["tile_w"]), y1 + int(t["tile_h"])
+        if not (x1 <= fx <= x2 and y1 <= fy <= y2) or footprint_homography(t) is None:
+            continue
+        d = (fx - (x1 + x2) / 2) ** 2 + (fy - (y1 + y2) / 2) ** 2
+        if d < best_d:
+            best, best_d = t, d
+    if best is None:
+        return None
+    return pixel_to_geo(best, fx - int(best["tile_x"]), fy - int(best["tile_y"]))
+
+
 def geolocate_detection(det):
-    tw, th = max(1, det.tile_w), max(1, det.tile_h)
     if det.mask is not None:
         ys, xs = np.where(det.mask)
         if len(xs):
-            cx = float(xs.mean()) / tw
-            cy = float(ys.mean()) / th
+            u, v = float(xs.mean()), float(ys.mean())
         else:
-            cx = ((det.bbox_tile[0] + det.bbox_tile[2]) / 2) / tw
-            cy = ((det.bbox_tile[1] + det.bbox_tile[3]) / 2) / th
+            u = (det.bbox_tile[0] + det.bbox_tile[2]) / 2
+            v = (det.bbox_tile[1] + det.bbox_tile[3]) / 2
     else:
-        cx = ((det.bbox_tile[0] + det.bbox_tile[2]) / 2) / tw
-        cy = ((det.bbox_tile[1] + det.bbox_tile[3]) / 2) / th
-    cx = max(0.0, min(1.0, cx))
-    cy = max(0.0, min(1.0, cy))
-    return _bilinear(
-        (det.fp_nw_lat, det.fp_nw_lon), (det.fp_ne_lat, det.fp_ne_lon),
-        (det.fp_sw_lat, det.fp_sw_lon), (det.fp_se_lat, det.fp_se_lon),
-        cx, cy,
-    )
+        u = (det.bbox_tile[0] + det.bbox_tile[2]) / 2
+        v = (det.bbox_tile[1] + det.bbox_tile[3]) / 2
+    tile = {
+        "tile_w": det.tile_w, "tile_h": det.tile_h,
+        "fp_nw_lat": det.fp_nw_lat, "fp_nw_lon": det.fp_nw_lon,
+        "fp_ne_lat": det.fp_ne_lat, "fp_ne_lon": det.fp_ne_lon,
+        "fp_se_lat": det.fp_se_lat, "fp_se_lon": det.fp_se_lon,
+        "fp_sw_lat": det.fp_sw_lat, "fp_sw_lon": det.fp_sw_lon,
+    }
+    u = max(0.0, min(float(det.tile_w), u))
+    v = max(0.0, min(float(det.tile_h), v))
+    if det.geo_tiles:
+        ll = _geolocate_via_tiles(det, u, v)
+        if ll is not None:
+            return ll
+    return pixel_to_geo(tile, u, v)
 
 
 def geolocate_stage(confirmed):
@@ -939,76 +1057,126 @@ def track_stage(confirmed: list, color: str = "#4ade80") -> list:
 # Orchestrator
 # ─────────────────────────────────────────────────────────────────────────────
 
-def run_detection_pipeline(
-    params,
-    all_tiles,
-    original_query,
-    analyst,
-    sam_segmentor,
-    api_key,
-    model_version,
-    timeout_s = 180,
-    actual_alt_m=100.0,
-    color="#4ade80",
-    **_kwargs,
-):
-    logger.info(
-        "Detection pipeline | query=%r | classes=%s | confidence=%.3f | "
-        "tiles=%d | alt=%.0fm",
-        original_query, params.object_classes, params.object_confidence,
-        len(all_tiles), actual_alt_m,
-    )
+# ── Stage 0 — detector inputs ────────────────────────────────────────────────
 
-    if not all_tiles:
-        logger.warning("No tiles — aborted")
-        return []
+TILE_SIZE    = 640
+TILE_OVERLAP = 64
+_FP_KEYS = ("fp_nw_lat", "fp_nw_lon", "fp_ne_lat", "fp_ne_lon",
+            "fp_se_lat", "fp_se_lon", "fp_sw_lat", "fp_sw_lon")
 
-    _cstats.start_run(original_query, params.object_confidence)
 
-    # CLIP pre-filter (easy/medium only)
-    # Threshold lowered from 20→4 so this fires during per-frame streaming
-    # (typically 8 tiles/frame).  For small sets keep 50-60 % (conservative);
-    # for large batch sets keep 30 %.
-    if params.expected_difficulty != "hard" and len(all_tiles) >= 4:
-        try:
-            from core.services import get_search_lib
-            lib   = get_search_lib()
-            q_str = "aerial drone nadir overhead view: " + " ".join(params.object_classes)
-            q_vec = np.array(lib.encode_text(q_str), dtype=np.float32)
-            q_vec /= np.linalg.norm(q_vec) + 1e-9
-            vecs   = np.array([t["vector"] for t in all_tiles], dtype=np.float32)
-            norms  = np.linalg.norm(vecs, axis=1, keepdims=True) + 1e-9
-            scores = (vecs / norms) @ q_vec
-            if len(all_tiles) <= 20:
-                top_n = max(2, int(len(all_tiles) * 0.60))   # streaming: keep 60 %
+def _frame_size(rows: list[dict]) -> tuple[int, int]:
+    return (max(int(r["tile_x"]) + int(r["tile_w"]) for r in rows),
+            max(int(r["tile_y"]) + int(r["tile_h"]) for r in rows))
+
+
+def _frame_record(rows: list[dict]) -> dict | None:
+    """One record covering the whole frame, from a frame row or from its tile rows
+    (corner tiles give the frame's footprint corners exactly)."""
+    W, H = _frame_size(rows)
+    for r in rows:
+        if int(r["tile_x"]) == 0 and int(r["tile_y"]) == 0 \
+                and int(r["tile_w"]) == W and int(r["tile_h"]) == H:
+            return dict(r)
+
+    def corner(px, py, key):
+        for r in rows:
+            x1, y1 = int(r["tile_x"]), int(r["tile_y"])
+            x2, y2 = x1 + int(r["tile_w"]), y1 + int(r["tile_h"])
+            if (px in (x1, x2)) and (py in (y1, y2)):
+                # the tile corner that coincides with frame corner (px, py)
+                k = ("n" if py == y1 else "s") + ("w" if px == x1 else "e")
+                return r[f"fp_{k}_lat"], r[f"fp_{k}_lon"]
+        return None
+
+    cs = {"nw": corner(0, 0, "nw"), "ne": corner(W, 0, "ne"),
+          "se": corner(W, H, "se"), "sw": corner(0, H, "sw")}
+    if any(v is None for v in cs.values()):
+        return None
+    rec = dict(rows[0])
+    rec.update(tile_x=0, tile_y=0, tile_w=W, tile_h=H, _geo_tiles=list(rows),
+               image_path=f"{Path(rec['parent_path']).stem}_frame.jpg")
+    for k, (la, lo) in cs.items():
+        rec[f"fp_{k}_lat"], rec[f"fp_{k}_lon"] = float(la), float(lo)
+    return rec
+
+
+def _split_tiles(frame_rec: dict, tile_size: int = TILE_SIZE, overlap: int = TILE_OVERLAP) -> list[dict]:
+    """640 px tiles of a frame record, footprints through the frame's homography."""
+    W, H = int(frame_rec["tile_w"]), int(frame_rec["tile_h"])
+    stride = tile_size - overlap
+    out = []
+    for y in range(0, H, stride):
+        for x in range(0, W, stride):
+            w, h = min(tile_size, W - x), min(tile_size, H - y)
+            t = dict(frame_rec)
+            t.update(tile_x=x, tile_y=y, tile_w=w, tile_h=h,
+                     image_path=f"{Path(frame_rec['parent_path']).stem}_t{x}_{y}.jpg")
+            for k, (u, v) in {"nw": (x, y), "ne": (x + w, y), "se": (x + w, y + h),
+                              "sw": (x, y + h)}.items():
+                t[f"fp_{k}_lat"], t[f"fp_{k}_lon"] = pixel_to_geo(frame_rec, u, v)
+            out.append(t)
+    return out
+
+
+def detection_inputs(rows: list[dict], mode: str | None = None) -> list[dict]:
+    """Index rows -> detector inputs, grouped by frame in time order.
+
+    frame: one input per frame (the whole frame as a single "tile", so the tile-based
+           code downstream is unchanged).
+    tiles: 640 px tiles; frames indexed as whole-frame rows are split here.
+    Works whichever way the index was written (old missions have tile rows).
+    """
+    mode = (mode or getattr(settings, "OD_INPUT_MODE", "frame")).lower()
+    by_frame: dict[str, list[dict]] = defaultdict(list)
+    for r in rows:
+        by_frame[r["parent_path"]].append(r)
+    names = sorted(by_frame, key=lambda p: (_state.get("frame_timestamps", {}).get(Path(p).name, 0.0), p))
+    out: list[dict] = []
+    for parent in names:
+        frows = by_frame[parent]
+        if mode == "frame":
+            rec = _frame_record(frows)
+            if rec is not None:
+                out.append(rec)
             else:
-                top_n = max(20, int(len(all_tiles) * 0.30))   # batch: keep 30 %
-            idx    = np.argsort(scores)[::-1][:top_n]
-            tiles  = [all_tiles[i] for i in idx]
-            logger.info("CLIP pre-filter (%s): %d → %d tiles",
-                        params.expected_difficulty, len(all_tiles), len(tiles))
-        except Exception as exc:
-            logger.warning("CLIP pre-filter error (%s) — using all tiles", exc)
-            tiles = all_tiles
-    else:
-        tiles = all_tiles
+                logger.warning("No whole-frame footprint for %s; using its tiles", Path(parent).name)
+                out.extend(frows)
+        else:
+            if len(frows) == 1 and (frows[0]["tile_w"] > TILE_SIZE or frows[0]["tile_h"] > TILE_SIZE):
+                out.extend(_split_tiles(frows[0]))
+            else:
+                out.extend(sorted(frows, key=lambda r: (r["tile_y"], r["tile_x"])))
+    return out
 
-    # Stage 1
-    raw = run_detector_stage(
-        tiles=tiles,
-        classes=params.object_classes,
-        confidence=params.object_confidence,
-        api_key=api_key,
-        model_version=model_version,
-        timeout_s=timeout_s,
-    )
+
+def detector_threshold(params) -> float:
+    """Detector score threshold: one value for OmDet, the difficulty table for Grounding DINO."""
+    if getattr(settings, "OD_DETECTOR", "omdet") == "omdet":
+        return float(settings.OD_CONFIDENCE)
+    return float(params.object_confidence)
+
+
+# ── Stages 1-4 ────────────────────────────────────────────────────────────────
+
+def detect_candidates(tiles, params, original_query, analyst, *, api_key="", model_version="",
+                      timeout_s=180, actual_alt_m=100.0, classes=None):
+    """Detector -> NMS -> size filter -> (per-detection VLM) -> geolocation.
+
+    Returns geolocated Detection objects ready for track_stage().  With
+    OD_VERIFY=track every surviving box is kept (confirmed=True, VLM pending);
+    the per-track VLM (ai/track_vlm.py) checks each new track afterwards.
+    """
+    classes   = classes or params.object_classes
+    threshold = detector_threshold(params)
+    verify    = getattr(settings, "OD_VERIFY", "track")
+
+    raw = run_detector_stage(tiles=tiles, classes=classes, confidence=threshold,
+                             api_key=api_key, model_version=model_version, timeout_s=timeout_s)
     if not raw:
-        logger.info("No detections from detector — pipeline ends")
-        _cstats.finalize_run(_state["mission_paths"].detections) if _state.get("mission_paths") else None
         return []
     _cstats.record_gdino_detections(raw)
 
-    # Stage 2
     nms_output = cross_tile_nms(raw)
     _cstats.record_nms_result(raw, nms_output)
     candidates = [
@@ -1016,32 +1184,70 @@ def run_detection_pipeline(
         if (d.bbox_tile[2] - d.bbox_tile[0]) >= settings.DETECTION_MIN_BBOX_PX
         and (d.bbox_tile[3] - d.bbox_tile[1]) >= settings.DETECTION_MIN_BBOX_PX
     ]
-    logger.info("Min-size filter: kept %d candidates", len(candidates))
     _cstats.record_size_filter(nms_output, candidates)
     if not candidates:
-        _cstats.finalize_run(_state["mission_paths"].detections) if _state.get("mission_paths") else None
         return []
 
-    # Stage 3
-    candidates = sam_refine_stage(candidates, params.shape_priors, actual_alt_m, sam_segmentor)
-    if not candidates:
-        _cstats.finalize_run(_state["mission_paths"].detections) if _state.get("mission_paths") else None
+    canonical = getattr(params, "canonical_label", "") or ""
+    if verify == "detection":
+        # Cap per tile by detector score: the remote VLM batch is the costly part
+        max_per_tile = getattr(settings, "MAX_CANDIDATES_PER_TILE", 8)
+        buckets: dict = defaultdict(list)
+        for d in candidates:
+            buckets[(d.parent_path, d.tile_x, d.tile_y)].append(d)
+        candidates = []
+        for b in buckets.values():
+            b.sort(key=lambda x: x.confidence, reverse=True)
+            candidates.extend(b[:max_per_tile])
+        candidates = sam_refine_stage(candidates, getattr(params, "shape_priors", None),
+                                      actual_alt_m, None)
+        confirmed = vlm_verify_stage(candidates, params, original_query, analyst)
+        _cstats.record_vlm_result(candidates, confirmed or [])
+    else:
+        for d in candidates:
+            d.confirmed = True
+            d.canonical_label = canonical or d.label
+        confirmed = candidates
+
+    return geolocate_stage(confirmed) if confirmed else []
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Orchestrator (query + auto-analysis over the whole index)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def run_detection_pipeline(
+    params,
+    all_tiles,
+    original_query,
+    analyst,
+    sam_segmentor=None,
+    api_key="",
+    model_version="",
+    timeout_s = 180,
+    actual_alt_m=100.0,
+    color="#4ade80",
+    **_kwargs,
+):
+    inputs = detection_inputs(all_tiles)
+    threshold = detector_threshold(params)
+    logger.info(
+        "Detection pipeline | query=%r | classes=%s | threshold=%.3f | %s inputs=%d | detector=%s",
+        original_query, params.object_classes, threshold,
+        getattr(settings, "OD_INPUT_MODE", "frame"), len(inputs),
+        getattr(settings, "OD_DETECTOR", "omdet"),
+    )
+    if not inputs:
+        logger.warning("No detector inputs — aborted")
         return []
 
-    # Stage 4
-    vlm_candidates = candidates
-    confirmed = vlm_verify_stage(vlm_candidates, params, original_query, analyst)
-    _cstats.record_vlm_result(vlm_candidates, confirmed if confirmed else [])
-    if not confirmed:
-        _cstats.finalize_run(_state["mission_paths"].detections) if _state.get("mission_paths") else None
-        return []
-
-    # Stage 5
-    confirmed = geolocate_stage(confirmed)
-
-    # Stage 6
-    tracks = track_stage(confirmed, color=color)
-
+    _cstats.start_run(original_query, threshold)
+    confirmed = detect_candidates(
+        inputs, params, original_query, analyst,
+        api_key=api_key, model_version=model_version, timeout_s=timeout_s,
+        actual_alt_m=actual_alt_m,
+    )
+    tracks = track_stage(confirmed, color=color) if confirmed else []
     logger.info("Pipeline: %d tracks, %d detections", len(tracks), len(confirmed))
     if _state.get("mission_paths"):
         _cstats.finalize_run(_state["mission_paths"].detections)

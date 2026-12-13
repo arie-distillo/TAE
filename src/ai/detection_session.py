@@ -35,6 +35,33 @@ logger = logging.getLogger("TAE.DetectionSession")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# View window (frame mode)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def view_window(det) -> tuple[dict, list]:
+    """The image region shown for a detection and its box inside that region.
+
+    In tiles mode this is the tile.  In frame mode the "tile" is the whole frame,
+    too large to show a small object, so a window of OD_VIEW_WINDOW_PX (or the box
+    plus margin, if larger) centred on the box is used, clamped to the frame.
+    """
+    win = int(getattr(settings, "OD_VIEW_WINDOW_PX", 640))
+    tx, ty, tw, th = det.tile_x, det.tile_y, det.tile_w, det.tile_h
+    x1, y1, x2, y2 = det.bbox_tile
+    if tw <= win and th <= win:
+        return ({"parent_path": det.parent_path, "tile_x": tx, "tile_y": ty,
+                 "tile_w": tw, "tile_h": th}, list(det.bbox_tile))
+    side_w = min(tw, max(win, int((x2 - x1) * 1.5)))
+    side_h = min(th, max(win, int((y2 - y1) * 1.5)))
+    cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+    wx = max(0, min(tw - side_w, cx - side_w // 2))
+    wy = max(0, min(th - side_h, cy - side_h // 2))
+    view = {"parent_path": det.parent_path, "tile_x": tx + wx, "tile_y": ty + wy,
+            "tile_w": side_w, "tile_h": side_h}
+    return view, [x1 - wx, y1 - wy, x2 - wx, y2 - wy]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Image URL collection
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -61,15 +88,10 @@ def collect_img_urls(track) -> list[str]:
         if id(det) in det_crops:
             continue   # already annotated this detection object in this session
         try:
+            view, bbox = view_window(det)
             url, disk_path = _annotate_and_save(
-                {
-                    "parent_path": det.parent_path,
-                    "tile_x":      det.tile_x,
-                    "tile_y":      det.tile_y,
-                    "tile_w":      det.tile_w,
-                    "tile_h":      det.tile_h,
-                },
-                det.bbox_tile,
+                view,
+                bbox,
                 track.best.label,
                 gdino_confidence=det.confidence,
                 vlm_confidence=getattr(det, "vlm_confidence", 0.0),
@@ -99,12 +121,16 @@ def build_detection_record(track, color: str) -> dict:
     from core.app_state import _state
     best      = track.best
     det_crops = _state.get("det_crops", {})
+    tv        = _state.get("track_vlm", {}).get(track.track_id, {})
+    vlm_conf  = tv.get("p_yes", getattr(best, "vlm_confidence", 0.0)) or 0.0
     return {
         "lat":              track.lat,
         "lon":              track.lon,
         "label":            best.label,
         "color":            color,
-        "confirmed":        True,
+        "confirmed":        tv.get("status") != "rejected",
+        "vlm_status":       tv.get("status", "pending" if settings.OD_VERIFY == "track" else "n/a"),
+        "vlm_attributes":   tv.get("attributes", {}),
         "img_urls":         [],
         "is_multiangle":    len(track.detections) > 1,
         "source_count":     len(track.detections),
@@ -117,8 +143,8 @@ def build_detection_record(track, color: str) -> dict:
         "tile_w":           best.tile_w,
         "tile_h":           best.tile_h,
         "gdino_confidence": round(best.confidence, 4),
-        "vlm_confidence":   round(getattr(best, "vlm_confidence", 0.0), 4),
-        "vlm_reason":       getattr(best, "vlm_reason", ""),
+        "vlm_confidence":   round(float(vlm_conf), 4),
+        "vlm_reason":       tv.get("reason", getattr(best, "vlm_reason", "")),
         "vlm_report":       best.vlm_report,
         "track_id":         track.track_id,
         "trajectory": [
@@ -176,8 +202,12 @@ def commit_tracks(
     if replace:
         _state["detections"] = {}
 
+    hide = bool(getattr(settings, "TRACK_VLM_HIDE_REJECTED", True))
+    tv_state = _state.get("track_vlm", {})
     new_det_ids: list[str] = []
     for track in tracks:
+        if hide and tv_state.get(track.track_id, {}).get("status") == "rejected":
+            continue
         det_id = (
             f"{track.label}_{track.track_id}"
             if replace
@@ -291,11 +321,7 @@ def stream_detect_and_commit(
     rebuilt from full accumulated history each call.  Stable sha1 track IDs
     mean no map marker flicker despite the full replacement.
     """
-    from ai.detection_pipeline import (
-        run_detector_stage, cross_tile_nms,
-        sam_refine_stage, vlm_verify_stage,
-        geolocate_stage, track_stage,
-    )
+    from ai.detection_pipeline import detect_candidates, detector_threshold, track_stage
     from core import confidence_stats as _cstats
     from core.app_state import _state
 
@@ -304,68 +330,26 @@ def stream_detect_and_commit(
 
     kw = pipeline_call_kwargs(color, actual_alt_m)
 
-    # GDINO enriched classes when Tasks 5/6 are active
-    gdino_classes = params.object_classes
+    # Grounding DINO enriched classes (Tasks 5/6), when the intent provides them
+    classes = params.object_classes
     if getattr(settings, "GDINO_ENRICHED_QUERY", True):
         enriched = getattr(params, "gdino_classes", [])
         if enriched:
-            gdino_classes = enriched
+            classes = enriched
 
-    _cstats.open_stream_run(definition, params.object_confidence)
+    _cstats.open_stream_run(definition, detector_threshold(params))
 
-    raw = run_detector_stage(
-        tiles         = tiles,
-        classes       = gdino_classes,
-        confidence    = params.object_confidence,
-        api_key       = kw["api_key"],
-        model_version = kw["model_version"],
-        timeout_s     = kw["timeout_s"],
+    confirmed = detect_candidates(
+        tiles, params, definition, analyst,
+        api_key=kw["api_key"], model_version=kw["model_version"],
+        timeout_s=kw["timeout_s"], actual_alt_m=actual_alt_m, classes=classes,
     )
-    if not raw:
-        return [], []
-    _cstats.record_gdino_detections(raw)
-
-    nms_output = cross_tile_nms(raw)
-    _cstats.record_nms_result(raw, nms_output)
-    candidates = [
-        d for d in nms_output
-        if (d.bbox_tile[2] - d.bbox_tile[0]) >= settings.DETECTION_MIN_BBOX_PX
-        and (d.bbox_tile[3] - d.bbox_tile[1]) >= settings.DETECTION_MIN_BBOX_PX
-    ]
-    _cstats.record_size_filter(nms_output, candidates)
-    if not candidates:
-        return [], []
-
-    # Per-tile candidate capping by GDINO confidence (Task 1)
-    max_per_tile = getattr(settings, "MAX_CANDIDATES_PER_TILE", 8)
-    buckets: dict = defaultdict(list)
-    for d in candidates:
-        buckets[(d.parent_path, d.tile_x, d.tile_y)].append(d)
-    capped = []
-    for b in buckets.values():
-        b.sort(key=lambda x: x.confidence, reverse=True)
-        capped.extend(b[:max_per_tile])
-    candidates = capped
-
-    candidates = sam_refine_stage(
-        candidates, params.shape_priors, actual_alt_m, None
-    )
-    if not candidates:
-        return [], []
-
-    vlm_candidates = candidates
-    confirmed = vlm_verify_stage(vlm_candidates, params, definition, analyst)
-    _cstats.record_vlm_result(vlm_candidates, confirmed if confirmed else [])
-    if not confirmed:
-        return [], []
-
-    confirmed = geolocate_stage(confirmed)
     if not confirmed:
         return [], []
 
     _state.setdefault("stream_confirmed", []).extend(confirmed)
     logger.info(
-        "stream_detect: +%d confirmed | session total %d",
+        "stream_detect: +%d detection(s) | session total %d",
         len(confirmed), len(_state["stream_confirmed"]),
     )
 

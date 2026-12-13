@@ -65,7 +65,39 @@ class Settings(BaseSettings):
     CLIP_MODEL: str = "ViT-B/32"
     CLIP_DIM:   int = 512
 
-    # ── AI — Object detection ───────────────────────────────────────────────
+    # ── AI — Object detection: local pipeline (see docs/od-pipeline-design.md) ──
+    OD_DETECTOR:     str   = "omdet"   # omdet (local OmDet-Turbo, CPU) | gdino_replicate (cloud)
+    OD_INPUT_MODE:   str   = "frame"   # frame: whole frame, one detector call per sampled frame
+    #                                    tiles: 640 px tiles (small objects; novelty tiles apply)
+    OD_MODEL_ID:     str   = "omlab/omdet-turbo-swin-tiny-hf"
+    OD_THREADS:      int   = 8         # torch threads for the detector; 8 is fastest on the i5-13420H
+    OD_NUM_QUERIES:  int   = 900       # decoder queries; 300 is ~17% faster for ~4 points of recall
+    OD_CONFIDENCE:   float = 0.25      # one detector threshold (OmDet); replaces the difficulty levels
+    OD_BOX_NMS_IOU:  float = 0.5       # class-agnostic NMS: one box per object, keeping its top class
+    OD_VIEW_WINDOW_PX: int = 640       # in frame mode, detection crops shown in the UI use this window
+    # Verification: "track" = VLM once per new track (background, low priority);
+    # "detection" = the old per-detection remote VLM batch (Grounding DINO era); "off".
+    OD_VERIFY:       str   = "track"
+
+    # ── AI — Per-track / on-click VLM ─────────────────────────────────────────
+    TRACK_VLM_BACKEND:  str   = "local"    # local (transformers, Qwen3-VL-2B) | remote (VLM_MODEL via OpenRouter) | off
+    LOCAL_VLM_MODEL:    str   = "Qwen/Qwen3-VL-2B-Instruct"
+    LOCAL_VLM_THREADS:  int   = 4          # leaves cores for the detector; ~7 s per crop on the i5 at 8 threads
+    LOCAL_VLM_DTYPE:    str   = "float32"  # bfloat16 only on CPUs with AVX-512 / AMX
+    TRACK_VLM_THRESHOLD: float = 0.5       # P(yes) at or above which a track is confirmed
+    TRACK_VLM_MIN_DETECTIONS: int = 1      # detections a track needs before it is checked
+    TRACK_VLM_HIDE_REJECTED:  bool = True  # drop rejected tracks from the map and panels
+    TRACK_VLM_CROP_PAD:  float = 0.20      # crop = box + this share of its longer side (tight20)
+    TRACK_VLM_QUEUE_MAX: int   = 50        # pending track checks; the oldest are dropped beyond this
+
+    # ── AI — Mission intent ────────────────────────────────────────────────────
+    INTENT_PROVIDER:     str   = "ollama"   # ollama (local text LLM) | openrouter (INTENT_MODEL)
+    INTENT_SCHEMA:       str   = "slim"     # slim (6 fields) | full (legacy 22-field _FlatIntent; openrouter only)
+    INTENT_OLLAMA_MODEL: str   = "qwen3.5:2b"
+    OLLAMA_HOST:         str   = "http://localhost:11434"
+    INTENT_TIMEOUT_S:    float = 90.0      # local model on CPU; keyword fallback after this
+
+    # ── AI — Object detection (shared / Grounding DINO) ─────────────────────
     DETECTION_MIN_BBOX_PX: int = 8   # minimum detection bounding box side length in pixels
     DETECTION_CONFIDENCE: dict[str, float] = {
         "easy":   0.30,   # large, visually distinctive objects (buildings, vehicles)
@@ -219,8 +251,11 @@ class Settings(BaseSettings):
     #                                        effective floor of the pre-drongo code on 4K footage.
 
     # ── Video ingestion ──────────────────────────────────────────────────────
-    VIDEO_SAMPLE_INTERVAL_SEC: float = 2.0   # fixed interval (used when adaptive=False)
-    VIDEO_ADAPTIVE_SAMPLING:   bool  = True  # compute interval from SRT altitude+speed
+    # One sampling setting for all paths: uploaded videos, live streams with telemetry
+    # and live streams without it. In streams the detector also paces itself: it takes
+    # the newest sampled frame when it is free and skips the ones in between.
+    VIDEO_SAMPLE_INTERVAL_SEC: float = 3.0   # seconds between frames given to object detection
+    VIDEO_ADAPTIVE_SAMPLING:   bool  = False # True: interval from telemetry altitude + speed (overlap target)
     VIDEO_TARGET_OVERLAP_PCT:  float = 60.0  # target ground overlap between samples
 
     def model_post_init(self, __context):

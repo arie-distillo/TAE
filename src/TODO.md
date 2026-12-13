@@ -31,7 +31,11 @@
 
 ## Object detection
 
-- [] detection of tiny objects
+- [] detection of tiny objects (for now: `OD_INPUT_MODE=tiles` runs OmDet on 640 px tiles)
+- [] Faster local VLM for the per-track check: Qwen3-VL-2B int8/int4 via OpenVINO or llama.cpp's own server (2-4x plausible, not measured; now ~7 s per crop on the i5 in float32)
+- [] Colour / attribute questions of the per-track VLM: not yet measured on real footage
+- [] Real footage with non-COCO objects, for the detector and the VLM
+- [] Native i5 timing of the intent parser with Ollama `qwen3.5:2b`
 
 ## Motion detection
 
@@ -81,7 +85,7 @@
 
 ## Cleanup
 
-- [] code duplication in `_bg_detect_callback` `_stream_on_frame_telem` and `run_detection_pipeline`
+- [v] code duplication in `_bg_detect_callback` `_stream_on_frame_telem` and `run_detection_pipeline` → shared `detect_candidates()` (Dec 2026)
 - [] migrate the map renderer to read from detections.json (as you suggested) so we can reitire tracks.json
 - [] two different usages of term   `segment` - (1) image segmentation with SAM2, and (2) video segmentations. Confusing
 - [] clean up capabilities per intent - Claude chat "Feature toggles"

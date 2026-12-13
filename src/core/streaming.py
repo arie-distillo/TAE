@@ -5,7 +5,7 @@ Two processing paths depending on whether the source carries an embedded
 djmd telemetry stream:
 
 Path A — no embedded telemetry (fixed GPS anchor)
-    ffmpeg writes JPEG frames at FRAME_INTERVAL_S to frames_dir/.
+    ffmpeg writes JPEG frames every VIDEO_SAMPLE_INTERVAL_SEC to frames_dir/.
     Background thread batches new frames → on_frames(paths, lat, lon).
 
 Path B — djmd telemetry detected (per-frame real-time)
@@ -38,7 +38,10 @@ from typing import Callable
 logger = logging.getLogger("TAE.Stream")
 
 # ── tunables ──────────────────────────────────────────────────────────────────
-FRAME_INTERVAL_S   = 2.0    # JPEG extraction rate (Path A only)
+def _sample_interval_s() -> float:
+    """The one sampling setting (VIDEO_SAMPLE_INTERVAL_SEC), for both paths."""
+    from config import settings
+    return float(getattr(settings, "VIDEO_SAMPLE_INTERVAL_SEC", 3.0))
 SEGMENT_DURATION_S = 5      # MP4 segment length in seconds
 ANALYSIS_EVERY_N   = 5      # call on_analyse() every N segments (Path A)
 HLS_SEGMENT_S      = 2
@@ -137,6 +140,7 @@ class StreamManager:
             self._frames_dir  = frames_dir
             self._frame_count = 0
             self._timeline_ms = 0
+            self._next_sample_ms = 0     # absolute time of the next sample (Path B)
             self._error       = None
             self._stopping    = False
 
@@ -234,7 +238,7 @@ class StreamManager:
             # Path A: JPEG frames at fixed interval
             cmd += [
                 "-map", "0:v:0",
-                "-vf", f"fps=1/{FRAME_INTERVAL_S}",
+                "-vf", f"fps=1/{_sample_interval_s()}",
                 "-q:v", "3", "-update", "0",
                 str(frame_pat),
             ]
@@ -505,10 +509,17 @@ class StreamManager:
         # NOT uniform (e.g. 25s then 16s) — accumulate the real per-segment
         # duration rather than assuming SEGMENT_DURATION_S.
         base_ms = self._timeline_ms
+        from config import settings as _s
         try:
             frame_pairs = video_sampler.sample_file(
                 seg_path, srt_frames=self._source_telem, out_dir=frames_dir,
                 base_ms=base_ms,
+                interval_sec       = _sample_interval_s(),
+                adaptive           = bool(getattr(_s, "VIDEO_ADAPTIVE_SAMPLING", False)),
+                target_overlap_pct = float(getattr(_s, "VIDEO_TARGET_OVERLAP_PCT", 60.0)),
+                sensor_w_mm        = float(getattr(_s, "SENSOR_WIDTH_MM", 6.3)),
+                focal_mm           = float(getattr(_s, "FOCAL_LENGTH_MM", 4.5)),
+                first_ms           = max(0, self._next_sample_ms - base_ms),
             )
         except Exception as exc:
             logger.warning("Segment %s VideoSampler error: %s", seg_path.name, exc)
@@ -529,6 +540,10 @@ class StreamManager:
         # Advance the absolute timeline by this segment's TRUE duration so the
         # next segment's frames resolve telemetry at the correct video time.
         self._timeline_ms = base_ms + self._segment_duration_ms(seg_path)
+        # Keep the sampling cadence across segments (it used to restart at 0 in each one)
+        if frame_pairs and frame_pairs[-1][1] is not None:
+            step_ms = int(getattr(video_sampler, "last_interval_sec", _sample_interval_s()) * 1000)
+            self._next_sample_ms = int(frame_pairs[-1][1].timestamp_ms) + step_ms
 
         if not frame_pairs:
             logger.debug("Segment %s: no sampled frames", seg_path.name)

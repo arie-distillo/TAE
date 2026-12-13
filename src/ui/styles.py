@@ -1044,7 +1044,11 @@ function _swapMap(old, version) {
   var savedView = null;
   var lm = _leafletMap(old.contentWindow);
   if (lm) {
-    try { var c = lm.getCenter(); savedView = {lat: c.lat, lng: c.lng, zoom: lm.getZoom()}; } catch (e) {}
+    try {
+      var c = lm.getCenter(), b = lm.getBounds();
+      savedView = {lat: c.lat, lng: c.lng, zoom: lm.getZoom(),
+                   s: b.getSouth(), w: b.getWest(), n: b.getNorth(), e: b.getEast()};
+    } catch (e) {}
   }
   var f = document.createElement('iframe');
   f.style.cssText = 'position:absolute;top:0;left:0;width:100%;height:100%;border:none;visibility:hidden';
@@ -1060,8 +1064,17 @@ function _swapMap(old, version) {
   }
   f.onload = function() {
     var lm2 = _leafletMap(f.contentWindow);
-    // Keep the user's view unless the server zoomed further in (new area to show)
-    if (lm2 && savedView && savedView.zoom >= lm2.getZoom()) {
+    // Keep the user's pan/zoom while the map shows the same area; when the server moved
+    // the map elsewhere (new stream, new mission area) or zoomed further in, show that.
+    var sameArea = false;
+    if (lm2 && savedView) {
+      try {
+        var c2 = lm2.getCenter();
+        sameArea = c2.lat >= savedView.s && c2.lat <= savedView.n &&
+                   c2.lng >= savedView.w && c2.lng <= savedView.e;
+      } catch (e) {}
+    }
+    if (sameArea && savedView.zoom >= lm2.getZoom()) {
       try { lm2.setView([savedView.lat, savedView.lng], savedView.zoom, {animate: false}); } catch (e) {}
     }
     // Show once the base tiles are drawn (or after 1.5 s at most)
@@ -1143,11 +1156,19 @@ function _populateDrawerStreamConfig() {
   if (url && el) el.value = url;
 }
 
+// Trim spaces and one pair of surrounding quotes (Windows "Copy as path" adds them)
+function stripQuotes(s) {
+  s = (s || '').trim();
+  if (s.length >= 2 && s[0] === s[s.length - 1] && (s[0] === '"' || s[0] === "'"))
+    s = s.slice(1, -1).trim();
+  return s;
+}
+
 function startStream(event) {
   // Read URL from drawer input if open, else from localStorage
   var urlEl = document.getElementById('stream-url');
-  var url = (urlEl && urlEl.value.trim()) ? urlEl.value.trim()
-          : (localStorage.getItem('tae_stream_url') || '').trim();
+  var url = (urlEl && stripQuotes(urlEl.value)) ? stripQuotes(urlEl.value)
+          : stripQuotes(localStorage.getItem('tae_stream_url'));
 
   if (!url) {
     // No URL anywhere — open Mission settings to configure
@@ -1479,6 +1500,21 @@ function closeDrawer() {
   var panel   = document.getElementById('drawer-panel');
   if (overlay) overlay.classList.remove('open');
   if (panel)   panel.classList.remove('open');
+}
+
+// Mission create / save / archive / delete / switch (hx-on attrs from _MISSION_ACTION)
+function missionActionStart() {
+  closeDrawer();
+  var drop = document.getElementById('mission-drop');
+  if (drop) drop.classList.remove('open');
+}
+
+function missionActionDone(evt) {
+  var xhr = evt.detail && evt.detail.xhr;
+  if (evt.detail && evt.detail.successful) { location.reload(); return; }
+  var msg = (xhr && xhr.responseText) ? xhr.responseText
+          : (xhr && xhr.status ? 'HTTP ' + xhr.status : 'no response from TAE');
+  alert('Mission action failed: ' + msg.slice(0, 300));
 }
 
 function toggleDeleteConfirm() {

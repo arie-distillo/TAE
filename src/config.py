@@ -99,6 +99,12 @@ class Settings(BaseSettings):
         "efd10a8ddc57ea28773327e881ce95e20cc1d734c589f7dd01d2036921ed78aa"
     )
     DETECTOR_TIMEOUT_S: int = 180   # max seconds to wait for all predictions to complete
+    # Replicate throttling (HTTP 429). With < $5 credit an account gets 6 predictions/min,
+    # burst 1. A throttled tile is retried after the wait Replicate names ("resets in ~10s");
+    # the wait is shared by all detector threads so they do not keep hitting the limit.
+    DETECTOR_MAX_RETRIES:         int   = 6     # retries per tile on 429 / 5xx
+    DETECTOR_RETRY_WAIT_S:        float = 10.0  # wait when Replicate names none (doubles per retry)
+    DETECTOR_RETRY_MAX_WAIT_S:    float = 60.0  # cap on one wait
 
     # Approximately 22 metres at mid-latitudes (0.0002° × 111,000 m/° ≈ 22 m). 
     # Two detections from different frames that are within 22 metres of each other in geo-coordinates get assigned to the same track. 

@@ -1,58 +1,58 @@
-### Operations
+# TODO
+
+## Dec 2026
+
+- [] Need to improve the whole area of Mission configuration / Missions dropdown. Look for better UX / usability concept to manage missions (create / update / remove / start / stop). Some proecific issues (which may be irrelevant in case of concept revamp)
+  - Mission configuration panel not closing after action on it done, e.g. new mission defined, or a mission deleted
+  - Missions dropdown not refreshed after an action (a mission added or removed) done on mission configuration panel. Screen refresh required
+  - Missions dropdown captions occasionally become right aligned rather than left aligned
+- [v] On mission config panel, in streaming video path, should accept a path in quotes, and remove quotes
+- [v] When mission starts, a map of previous / unrelated mission is shown on a Map panel - until a new relevant map
+- [v] "Stop stream" button on Video panel is not needed, there is a Stop button on navbar
+- [v] When mission starts, Video panel shows a sign of broken link - until first indexed frame is displayed
+- [v] 2026-12-11 12:34:00,794 | WARNING | TAE.Tracker | Detector failed tile(576,576): ReplicateError Details: status: 429   detail: Request was throttled. Your rate limit for creating  redictions is reduced to 6 requests per minute with a burst of 1 requests while you have less than $5.0 in credit. Your rate limit resets in ~10s.
+- 2026-12-11 12:34:02,294 | INFO | httpx2 | HTTP Request: POST https://openrouter.ai/api/v1/chat/completions "HTTP/1.1 429 Too Many Requests"  → [v] already retried (OpenAI SDK 2× honouring Retry-After, then tenacity up to 4×); no change
+
+
+## Operations
+
 - [] add detailed logging at each step
 - [1] audit
 - [] Streaming a file from a local disk - what is the right behaviour at the end of the file? Can TAE stop at the end of a file?
 
-### Misc
-- [v] YOLO-World / Grounding DINO on each tile   ← fast, local, zero-shot  [YOLO26](https://docs.ultralytics.com/tasks#detection)
-- [v] Multi-Angle Persistence - how is it manifesetd in top 3 candidates? (see Gemini)
-- [v] Merge detections → NMS to remove duplicates from overlapping tiles
-- [3] Improve startup message if something already uploaded `_msg("TAE ready. Upload imagery to build the theater index, ""then query in natural language.", "sys"),`
-- [v] Investigate bad detections
-- [v] Missions
-  - [v] mission CRUD in UI
-  - [v] databases / directories per mission
-- [v] The Intent model extands a user query to addional terms. As a result, G-Dino may detect same object on different frames once as a `car` and once as a `SUV` which hurts tracking
+## Misc
+
+- [] Improve startup message if something already uploaded `_msg("TAE ready. Upload imagery to build the theater index, ""then query in natural language.", "sys"),`
 - [] Optimizing novelty tile processing with pixel-wise comparison (Clause chat)
 
-### Refactoring
-- [-] Split into two services - on-edge server and cloud server
-- [v] Refactor `main.py` into UI and business logic
+## Refactoring
 
-### Object detection
-- [v] learn CLIP
-- [v] is it useful to use Dino / Yolo?
+- [-] Split into two services - on-edge server and cloud server
+
+## Object detection
+
 - [] detection of tiny objects
 
-### Motion detection
+## Motion detection
+
 - [] Find suitable set of parameters for "2 cars 2m.mp4" Clause `Real-time detection of moving objects`
 
-### VLM
-- [v] would tiling help? Consider a full cycle, starting from indexing
-- [v] response quality - sometimes model returns bad "bbox" in "targets" like `[0, 0, 1000, 600] [1000, 600, 2000, 1200] [2000, 0, 3000, 600]` need to detect such casees and retry
-- [v] handle cases of a different intents, beyond finding a specific object
+## VLM
+
 - [] add context
-- [] agentic intent detection 
+- [] agentic intent detection
   - [v] object search intent
   - [v] anomaly detection intent
   - [] moving object intent
 - [v] persistent queries
 - [] VLM should confirm tracks, to keep "same" object instance as a track, and break a candiadet track of different object instances
   
-### Python libraries to manipulate / seacrh geo object
+## Python libraries to manipulate / seacrh geo object
+
 - [>] see Gemini chat
 
-### Jetson
-- [-] which one to purchase - dev kit?
+## UI
 
-### UI
-- [v] images upload
-- [v] video upload
-- [v] chat widget
-- [v] map with markers
-- [v] show time / frame when pointed on a marker on a map, bypass inetrmediate pop-up
-- [v] frames with detection on a timeline
-- [v] video panel vs. chat panel vs. image panel - inconsistency
 - [x] have panels resizeable (and movable?). By default a large video panel takes a central place
 - [x] Today clicking on Feed button on navbar opens an input panel (within Video panel) with Upload file and Stream url option and "Start stream" button. Please reorganize this as following: (1) the feed input panel should become a part of mission configuration, but without  (2) On the navbar instead of "Feed" should be a "Start/Stop stream" button. It should say Start when video is not streaming, and should say "Stop" when video is streaming 
 - [] Sometimes (I noticed this after mission finishes) a Missions dropdown looks corrupted (attached)
@@ -66,10 +66,12 @@
 - [] Motion tracks on the map - show only tracks with confidence above threshold (default = 70%) 
 - [] Refactor Create Mission drawer
 
-### Deployment
+## Deployment
+
 - [] Runpod
 
-### Defects
+## Defects
+
 - [v] Delete mission doesn't work
 - [v] Mission directories under DATA_DIR should be named after mission name, not mission id. The latter only as a fallback if name not defined
 - [v] video playback doesn't work
@@ -77,16 +79,13 @@
 - [v] video panel stall after ingestion / processing
 - [] update the anomaly path to be in sync with all the changes in object detection path
 
-### Cleanup
+## Cleanup
+
 - [] code duplication in `_bg_detect_callback` `_stream_on_frame_telem` and `run_detection_pipeline`
-- [v] replace all `yolo_` with `object_`
 - [] migrate the map renderer to read from detections.json (as you suggested) so we can reitire tracks.json
 - [] two different usages of term   `segment` - (1) image segmentation with SAM2, and (2) video segmentations. Confusing
 - [] clean up capabilities per intent - Claude chat "Feature toggles"
 
+## Geospatial
 
-
-### Geospatial
 - [v] Need to have retry on detector (Grounding DINO via Replicate) calls - fix for _run_detector_on_tile in ai/detection_pipeline.py  (see Claude)
-
-

@@ -22,6 +22,7 @@ import folium
 from fasthtml.common import *
 from monsterui.all import *
 from starlette.requests import Request
+from starlette.concurrency import run_in_threadpool
 
 from config import settings, MissionPaths
 from core.mission import MissionManager, Mission
@@ -153,9 +154,24 @@ def _mission_folder(mission_name: str, mission_id: str) -> str:
     slug = re.sub(r"_+", "_", slug).strip("_")[:32] or "mission"
     return f"{slug}_{mission_id[:8]}"
 
+def _mission_dir(mission: Mission) -> str:
+    """Folder of an existing mission. It is fixed when the mission is created and stored
+    as upload_path (<folder>/uploads), so renaming a mission keeps its data. Missions
+    whose stored folder is not under DATA_DIR any more fall back to the name rule."""
+    stored = Path(mission.upload_path).parent.name if mission.upload_path else ""
+    by_name = _mission_folder(mission.name, mission.id)
+    if stored and (Path(settings.DATA_DIR) / stored).is_dir():
+        if stored != by_name and (Path(settings.DATA_DIR) / by_name / "lancedb").is_dir() \
+                and any((Path(settings.DATA_DIR) / by_name / "lancedb").iterdir()):
+            logger.warning("Mission '%s' uses folder %s; %s (from its current name) also "
+                           "holds data and is not used", mission.name, stored, by_name)
+        return stored
+    return by_name
+
+
 def _activate_mission(mission: Mission) -> None:
     """Switch all server state to a different mission."""
-    paths = MissionPaths.for_mission(settings.DATA_DIR, _mission_folder(mission.name, mission.id))
+    paths = MissionPaths.for_mission(settings.DATA_DIR, _mission_dir(mission))
     paths.makedirs()
 
     _frame_img_cache.clear()
@@ -374,6 +390,17 @@ def _fmt_mission_date(created_at: str) -> str:
     return d.strftime("%b %d")
 
 
+# Mission create / save / archive / delete / switch: close the drawer at once, show the
+# navbar "Processing…" indicator, then reload the page so the drawer, the Missions
+# dropdown and the panels all show the new state (or report the error).
+_MISSION_ACTION = {
+    "hx_swap":                 "none",
+    "hx_indicator":            "#upload-ind",
+    "hx-on::before-request":   "missionActionStart()",
+    "hx-on::after-request":    "missionActionDone(event)",
+}
+
+
 def _navbar(ingested: bool = False, frame_count: int = 0, mission=None) -> FT:
     # Resolve mission info from state (more reliable than parameter for live display)
     mid          = _state.get("mission_id", "")
@@ -393,8 +420,7 @@ def _navbar(ingested: bool = False, frame_count: int = 0, mission=None) -> FT:
             ),
             cls="m-item" + (" m-item-active" if is_active else ""),
             hx_post=f"/missions/{m.id}/activate",
-            hx_swap="none",
-            **{"hx-on::after-request": "location.reload()"},
+            **_MISSION_ACTION,
         ))
 
     # "Show archived" row + "New mission" row
@@ -493,7 +519,6 @@ def _settings_drawer_content(mission: Mission | None, is_new: bool = False) -> F
     save_route  = "/missions" if is_new else f"/missions/{mid}"
     save_method = "hx_post" if is_new else "hx_patch"
     save_label  = "Create" if is_new else "Save"
-    after_save  = "location.reload()" if is_new else "closeDrawer(); document.querySelector('.drawer-title').textContent=document.getElementById('drawer-name').value;"
 
     danger = [] if is_new else [
         Div(cls="drawer-sep"),
@@ -501,8 +526,7 @@ def _settings_drawer_content(mission: Mission | None, is_new: bool = False) -> F
             Span("Danger zone", cls="drawer-label"),
             Button("Archive mission", cls="arch-btn",
                    hx_post=f"/missions/{mid}/archive",
-                   hx_swap="none",
-                   **{"hx-on::after-request": "location.reload()"}),
+                   **_MISSION_ACTION),
             Button("Delete mission…", cls="del-btn",
                    onclick="toggleDeleteConfirm()"),
             Div(
@@ -512,8 +536,7 @@ def _settings_drawer_content(mission: Mission | None, is_new: bool = False) -> F
                 Button("Permanently delete", cls="del-go",
                        hx_post=f"/missions/{mid}/delete",
                        hx_include="#del-confirm-input",
-                       hx_swap="none",
-                       **{"hx-on::after-request": "location.reload()"}),
+                       **_MISSION_ACTION),
                 cls="del-confirm",
                 id="del-confirm-box",
             ),
@@ -620,7 +643,8 @@ def _settings_drawer_content(mission: Mission | None, is_new: bool = False) -> F
                 Input(
                     id="stream-url", type="text",
                     placeholder="rtsp://192.168.1.1:554/live",
-                    oninput="localStorage.setItem('tae_stream_url', this.value)",
+                    oninput="localStorage.setItem('tae_stream_url', stripQuotes(this.value))",
+                    onchange="this.value = stripQuotes(this.value)",
                     style=(
                         "width:100%;background:var(--bg3);border:1px solid var(--border);"
                         "border-radius:5px;padding:6px 9px;color:var(--text);"
@@ -636,8 +660,7 @@ def _settings_drawer_content(mission: Mission | None, is_new: bool = False) -> F
                 save_label, cls="drawer-save-btn",
                 **{save_method: save_route,
                    "hx_include": "#drawer-name,#drawer-definition,[name='intents']",
-                   "hx_swap": "none",
-                   "hx-on::after-request": after_save},
+                   **_MISSION_ACTION},
             ),
             style="padding:4px 16px 12px",
         ),
@@ -1055,17 +1078,27 @@ def stream_panel():
         # being analysed — mirroring the "paused video" experience of a file upload.
         # The image src is refreshed by the setInterval in startStream() JS.
         # Always render <img id="stream-frame-img"> so getElementById always succeeds.
+        # The <img> stays hidden until a frame has loaded (an empty or 404 src would show
+        # the browser's broken-image icon); the placeholder shows until then.
         current = _state.get("stream_current_frame")
         ts      = int(time.time() * 1000)
+        img_kw  = {"src": f"/serve_stream_frame?ts={ts}"} if current else {}
         return (
             header,
             Div(
+                Div("Waiting for the first frame…", id="stream-frame-wait",
+                    style="display:flex;align-items:center;justify-content:center;"
+                          "min-height:120px;background:#111;color:var(--muted);font-size:11px"),
                 Img(
-                    src=f"/serve_stream_frame?ts={ts}" if current else "",
                     id="stream-frame-img",
-                    alt="Waiting for first frame…",
-                    style="width:100%;display:block;max-height:280px;"
+                    alt="",
+                    onload="this.style.display='block';"
+                           "var w=document.getElementById('stream-frame-wait');"
+                           "if(w)w.style.display='none';",
+                    onerror="this.style.display='none';",
+                    style="width:100%;display:none;max-height:280px;"
                           "object-fit:contain;background:#111;min-height:120px",
+                    **img_kw,
                 ),
                 cls="video-wrap",
             ),
@@ -1075,13 +1108,6 @@ def stream_panel():
                     Span(f"{st['frame_count']} frames", id="stream-frame-count",
                          style="color:var(--muted);font-size:9px"),
                     style="display:flex;justify-content:space-between;padding:10px 14px 6px",
-                ),
-                Button(
-                    "■ Stop stream",
-                    onclick="stopStream()",
-                    style="margin:0 14px 12px;padding:6px 12px;background:#7f1d1d;"
-                          "color:#fca5a5;border:1px solid #f87171;border-radius:5px;"
-                          "cursor:pointer;font-size:11px;font-family:var(--font-mono);width:calc(100% - 28px)",
                 ),
                 cls="stream-status",
             ),
@@ -1101,13 +1127,36 @@ def stream_panel():
             ),
         )
 
+def _start_fresh_stream_map(paths) -> None:
+    """Show a map of this stream only. The detections were reset above; the track files
+    of the previous run are moved aside (kept as *.prev.json) so its trajectories are not
+    drawn, and the map re-centres on this stream's first GPS fix."""
+    for f in (paths.detections / "tracks.json",
+              paths.motion_tracks / "motion_tracks.json"):
+        try:
+            if f.exists():
+                os.replace(f, f.with_suffix(".prev.json"))
+        except OSError as exc:
+            logger.warning("Could not move aside %s: %s", f.name, exc)
+    _state["_stream_map_centered"] = False
+    _build_map()
+
+
+def _strip_quotes(text: str) -> str:
+    """Trim spaces and one pair of surrounding quotes, as Windows "Copy as path" adds."""
+    text = text.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
+        text = text[1:-1].strip()
+    return text
+
+
 @rt("/stream/start", methods=["POST"])
 async def stream_start(request: Request):
     """Start the live stream. Body: {url, lat, lon}"""
     from starlette.responses import JSONResponse
     try:
         body = await request.json()
-        url  = (body.get("url") or "").strip()
+        url  = _strip_quotes(body.get("url") or "")
         lat  = float(body.get("lat") or _state["map_center"][0])
         lon  = float(body.get("lon") or _state["map_center"][1])
         if not url:
@@ -1164,6 +1213,7 @@ async def stream_start(request: Request):
             _state["motion_enabled"] = False
 
         _state["video_files"] = list(_state.get("video_files", []))  # keep existing
+        _start_fresh_stream_map(paths)
         logger.info("Stream started: url=%s lat=%s lon=%s", url, lat, lon)
         return JSONResponse({"ok": True, "motion": motion_on})
     except Exception as e:
@@ -1670,12 +1720,28 @@ def mission_new_drawer():
     return _settings_drawer_content(None, is_new=True)
 
 
+def _stop_stream_if_running() -> None:
+    """Stop the live stream and its workers (same steps as /stream/stop)."""
+    if not stream_mgr.running:
+        return
+    logger.info("Stopping the stream before switching or deleting the mission")
+    stream_stop()
+
+
+def _switch_mission(m: Mission) -> None:
+    """Make `m` the active mission. A running stream writes into the active mission's
+    folders, so it is stopped first rather than left writing into the new mission."""
+    if m.id != _state.get("mission_id"):
+        _stop_stream_if_running()
+    _activate_mission(m)
+
+
 @rt("/missions/{mission_id}/activate", methods=["POST"])
 def mission_activate(mission_id: str):
     m = mission_mgr.get(mission_id)
     if m:
-        _activate_mission(m)
-    return ""   # caller does location.reload()
+        _switch_mission(m)
+    return ""   # caller reloads the page (missionActionDone)
 
 
 @rt("/missions", methods=["POST"])
@@ -1696,8 +1762,9 @@ async def mission_create(request: Request):
     )
     if definition:
         mission_mgr.update(m.id, definition=definition)
-    _activate_mission(m)
-    return ""   # caller does location.reload()
+    # blocking work (LanceDB, map) runs off the event loop, so other requests keep flowing
+    await run_in_threadpool(_switch_mission, m)
+    return ""   # caller reloads the page (missionActionDone)
 
 
 @rt("/missions/{mission_id}", methods=["PATCH"])
@@ -1726,7 +1793,7 @@ def mission_archive(mission_id: str):
         mission_mgr.archive(mission_id)
         others = mission_mgr.list_active()
         if others:
-            _activate_mission(others[0])
+            _switch_mission(others[0])
     else:
         mission_mgr.archive(mission_id)
     return ""
@@ -1734,31 +1801,33 @@ def mission_archive(mission_id: str):
 
 @rt("/missions/{mission_id}/delete", methods=["POST"])
 async def mission_delete(mission_id: str, request: Request):
+    from starlette.responses import Response
     form         = await request.form()
     confirm_name = (form.get("del-confirm-input") or "").strip()
     m = mission_mgr.get(mission_id)
     if not m:
-        return ""
+        return Response("Mission not found.", status_code=404)
     if confirm_name != m.name:
         logger.warning("Delete rejected: typed %r != %r", confirm_name, m.name)
-        return ""
-    # Wipe data directory — name-based folder scheme
-    folder    = _mission_folder(m.name, mission_id)
-    data_root = Path(settings.DATA_DIR) / folder
-    if data_root.exists():
-        shutil.rmtree(str(data_root))
-    # Also wipe legacy bare-ID path if present
-    legacy = Path(settings.DATA_DIR) / mission_id
-    if legacy.exists() and legacy != data_root:
-        shutil.rmtree(str(legacy))
-    # If it was active, switch before deleting the DB record
+        return Response(f'Type the mission name "{m.name}" exactly to delete it.',
+                        status_code=400)
+    await run_in_threadpool(_delete_mission, m)
+    return ""   # caller reloads the page (missionActionDone)
+
+
+def _delete_mission(m: Mission) -> None:
+    """Delete a mission: leave it first (stream stopped, LanceDB switched to another
+    mission), then drop its record, then its folders. Removing the folders of the
+    active mission first fails on Windows, where its LanceDB files are still open."""
+    mission_id = m.id
+    folder     = _mission_dir(m)
     if mission_id == _state.get("mission_id"):
-        mission_mgr.delete(mission_id)
-        others = mission_mgr.list_active()
+        others = [o for o in mission_mgr.list_active() if o.id != mission_id]
         if others:
-            _activate_mission(others[0])
+            _switch_mission(others[0])
         else:
             # edge-case: no missions left → create Default
+            _stop_stream_if_running()
             _mid   = uuid.uuid4().hex
             _paths = MissionPaths.for_mission(settings.DATA_DIR, _mission_folder("Default", _mid))
             new_m = mission_mgr.create(
@@ -1770,9 +1839,22 @@ async def mission_delete(mission_id: str, request: Request):
                 mission_id       = _mid,
             )
             _activate_mission(new_m)
-    else:
-        mission_mgr.delete(mission_id)
-    return ""
+    mission_mgr.delete(mission_id)
+
+    # Wipe data directory — name-based folder scheme, plus legacy bare-ID path
+    data_root = Path(settings.DATA_DIR) / folder
+    legacy    = Path(settings.DATA_DIR) / mission_id
+    for d in {data_root, legacy}:
+        if d.exists():
+            failed: list[str] = []
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(str(d), onexc=lambda _f, path, _e: failed.append(path))
+            else:
+                shutil.rmtree(str(d), onerror=lambda _f, path, _e: failed.append(path))
+            if failed:
+                logger.warning("Mission '%s' deleted, but %d file(s) could not be removed "
+                               "from %s (still in use?): %s", m.name, len(failed), d,
+                               failed[:3])
 
 
 @rt("/missions/archived")
@@ -1788,8 +1870,7 @@ def missions_archived():
                 Span("archived", cls="m-item-date"),
                 cls="m-item",
                 hx_post=f"/missions/{m.id}/activate",
-                hx_swap="none",
-                **{"hx-on::after-request": "location.reload()"},
+                **_MISSION_ACTION,
             )
         )
     return *items,
@@ -2523,6 +2604,8 @@ def _stream_on_frame_telem(jpeg_path, srt_frame):
         _state["map_center"]        = [srt_frame.lat, srt_frame.lon]
         _state["map_zoom"]          = 16
         _state["_stream_map_centered"] = True
+        _build_map()                                  # show the stream's area now,
+        _state["_stream_updates_pending"] = True      # not at the next throttled rebuild
 
     # ── CLIP-index single frame (temp JSON → SimD3Environment → run_ingestion) ─
     meta_entry = _srt_parser.to_meta_entry(srt_frame, jpeg_path, w, h)

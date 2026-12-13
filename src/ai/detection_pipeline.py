@@ -25,6 +25,7 @@ import logging
 import os
 import re
 import tempfile
+import threading
 import time
 import uuid
 import hashlib
@@ -257,34 +258,86 @@ def _parse_detector_output(output, tile):
     return dets
 
 
-def _run_detector_on_tile(tile, query_str, box_threshold, client, model_version):
-    """Run Grounding DINO on one tile via client.run() (handles upload + poll)."""
+# ── Replicate throttling ─────────────────────────────────────────────────────
+# Replicate's client retries 429s only for GET-like requests; creating a prediction is a
+# POST, so a throttled tile used to come back as "no detections". All detector threads
+# share one "throttled until" time: after a 429 every thread waits it out before sending.
+_throttle_lock  = threading.Lock()
+_throttle_until = 0.0          # time.monotonic() before which no request is sent
+
+
+def _retryable_wait(exc: Exception, attempt: int) -> float | None:
+    """Seconds to wait before retrying `exc`, or None when it is not worth retrying."""
+    status = getattr(exc, "status", None)
+    text   = f"{getattr(exc, 'detail', '') or ''} {exc}"
+    if status is None:
+        m = re.search(r"status:\s*(\d{3})", text)
+        status = int(m.group(1)) if m else None
+    if status != 429 and not (status and 500 <= status < 600):
+        return None
+    m = re.search(r"resets in ~?\s*(\d+(?:\.\d+)?)\s*s", text)
+    wait = float(m.group(1)) + 1.0 if m else settings.DETECTOR_RETRY_WAIT_S * (2 ** attempt)
+    return min(wait, settings.DETECTOR_RETRY_MAX_WAIT_S)
+
+
+def _wait_while_throttled() -> None:
+    while True:
+        with _throttle_lock:
+            wait = _throttle_until - time.monotonic()
+        if wait <= 0:
+            return
+        time.sleep(wait)
+
+
+def _note_throttled(wait_s: float) -> None:
+    global _throttle_until
+    with _throttle_lock:
+        _throttle_until = max(_throttle_until, time.monotonic() + wait_s)
+
+
+def _run_detector_on_tile(tile, query_str, box_threshold, client, model_version,
+                          abandoned: threading.Event | None = None):
+    """Run Grounding DINO on one tile via client.run() (handles upload + poll).
+    Retries throttled (429) and server-error (5xx) requests; see _retryable_wait."""
     tile_img = _load_tile_img(tile)
     if tile_img is None:
         return []
     ok, buf = cv2.imencode(".jpg", tile_img, [cv2.IMWRITE_JPEG_QUALITY, 90])
     if not ok:
         return []
+    tx, ty = tile.get("tile_x", 0), tile.get("tile_y", 0)
     tmp = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
     try:
         tmp.write(buf.tobytes())
         tmp.close()
-        with open(tmp.name, "rb") as fh:
-            output = client.run(
-                model_version,
-                input={
-                    "image":          fh,
-                    "query":          query_str,
-                    "box_threshold":  box_threshold,
-                    "text_threshold": box_threshold,
-                },
-            )
-        return _parse_detector_output(output, tile)
-    except Exception as exc:
-        logger.warning(
-            "Detector failed tile(%d,%d): %s",
-            tile.get("tile_x", 0), tile.get("tile_y", 0), exc,
-        )
+        max_retries = settings.DETECTOR_MAX_RETRIES
+        for attempt in range(max_retries + 1):
+            _wait_while_throttled()
+            if abandoned is not None and abandoned.is_set():
+                return []                 # the detector stage gave up on this batch
+            try:
+                with open(tmp.name, "rb") as fh:
+                    output = client.run(
+                        model_version,
+                        input={
+                            "image":          fh,
+                            "query":          query_str,
+                            "box_threshold":  box_threshold,
+                            "text_threshold": box_threshold,
+                        },
+                    )
+                return _parse_detector_output(output, tile)
+            except Exception as exc:
+                wait = _retryable_wait(exc, attempt)
+                if wait is None or attempt == max_retries:
+                    logger.warning(
+                        "Detector failed tile(%d,%d)%s: %s", tx, ty,
+                        f" after {attempt} retries" if attempt else "", exc,
+                    )
+                    return []
+                _note_throttled(wait)
+                logger.info("Detector throttled tile(%d,%d) — retry %d/%d in %.0f s",
+                            tx, ty, attempt + 1, max_retries, wait)
         return []
     finally:
         try:
@@ -308,6 +361,7 @@ def run_detector_stage(tiles, classes, confidence, api_key, model_version, timeo
       text_threshold — text matching threshold (same value as box_threshold)
     """
     from concurrent.futures import ThreadPoolExecutor, as_completed
+    from concurrent.futures import TimeoutError as FuturesTimeout
     import replicate
 
     if not api_key:
@@ -323,15 +377,19 @@ def run_detector_stage(tiles, classes, confidence, api_key, model_version, timeo
     )
 
     raw = []
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        futures = {
-            pool.submit(
-                _run_detector_on_tile,
-                tile, query_str, confidence, client, model_version,
-            ): tile
-            for tile in tiles
-        }
+    pool      = ThreadPoolExecutor(max_workers=8)
+    abandoned = threading.Event()
+    futures = {
+        pool.submit(
+            _run_detector_on_tile,
+            tile, query_str, confidence, client, model_version, abandoned,
+        ): tile
+        for tile in tiles
+    }
+    done = 0
+    try:
         for future in as_completed(futures, timeout=timeout_s):
+            done += 1
             tile = futures[future]
             try:
                 dets = future.result()
@@ -345,6 +403,13 @@ def run_detector_stage(tiles, classes, confidence, api_key, model_version, timeo
                 raw.extend(dets)
             except Exception as exc:
                 logger.warning("Tile future failed: %s", exc)
+    except FuturesTimeout:
+        # e.g. throttled retries took longer than DETECTOR_TIMEOUT_S: keep what finished
+        logger.warning("Detector stage timed out after %d s — %d of %d tile(s) not done",
+                       timeout_s, len(futures) - done, len(futures))
+    finally:
+        abandoned.set()
+        pool.shutdown(wait=False, cancel_futures=True)
 
     logger.info("Detector stage: %d raw detection(s)", len(raw))
     return raw

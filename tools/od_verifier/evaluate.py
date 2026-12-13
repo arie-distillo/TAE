@@ -171,6 +171,8 @@ def main(argv: list[str] | None = None) -> dict:
 
         for crop in args.crops:
             crops = [make_crop(ds.tile_image(c), c.bbox, crop) for c in cands]
+            if hasattr(ver, "boxed"):                    # VLM prompt says "in the green box" when drawn
+                ver.boxed = parse_crop(crop)[2]
             # Batch-1 timing first: it doubles as warm-up for the batched pass.
             k = min(args.latency_samples, len(crops))
             sel = np.linspace(0, len(crops) - 1, k).astype(int)
@@ -183,6 +185,13 @@ def main(argv: list[str] | None = None) -> dict:
 
             for scorer, s in out.scores.items():
                 add_run(ver.name, crop, scorer, s, lat)
+            for note in out.notes:
+                print(f"  note: {note}")
+            if getattr(ver, "answers", None):            # free-text answers of generative backends
+                safe = ver.name.replace("/", "_").replace(":", "_")
+                with (out_dir / f"answers_{safe}_{crop}.jsonl").open("w", encoding="utf-8") as fh:
+                    for a in ver.answers:
+                        fh.write(json.dumps(a, ensure_ascii=False) + "\n")
 
             if out.embeddings is not None and not args.no_probe:
                 s = M.probe_oof(out.embeddings, y, groups, qids, extras, cfg.folds, args.probe_c)

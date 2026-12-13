@@ -187,9 +187,12 @@ class _HF:
 class OmDet(_HF):
     default_id = "omlab/omdet-turbo-swin-tiny-hf"
 
+    num_queries = 0      # 0 = the checkpoint's value (900)
+
     def _load(self, mid):
         from transformers import AutoProcessor, OmDetTurboForObjectDetection
-        self.proc, self.model = AutoProcessor.from_pretrained(mid), OmDetTurboForObjectDetection.from_pretrained(mid)
+        kw = {"num_queries": self.num_queries} if self.num_queries else {}
+        self.proc, self.model = AutoProcessor.from_pretrained(mid), OmDetTurboForObjectDetection.from_pretrained(mid, **kw)
 
     def _detect(self, image, w, h):
         inputs = self.proc(image, text=self.prompts, return_tensors="pt")
@@ -257,7 +260,9 @@ def load_backend(spec: str, classes: dict[str, list[str]], threads: int = 0):
         return YoloX(arg, threads)
     if kind == "yoloe":
         return YoloE(arg, threads)
-    if kind == "omdet":
+    if kind == "omdet":                     # omdet | omdet:<model id> | omdet:nq=<decoder queries>
+        if arg.startswith("nq="):
+            OmDet.num_queries, arg = int(arg[3:]), ""
         return OmDet(arg, prompts, threads)
     if kind == "owlv2":
         return OwlV2(arg, prompts, threads)

@@ -13,6 +13,8 @@ Spec strings accepted by make_verifier():
     jev[:<model>]                  REMOTE: TypeSafe Jev typed decision (noul), needs TYPESAFE_API_KEY
                                    e.g. jev            (= jev-1.14.0)
     vega[:<size>]                  LOCAL: vegaml decision model on CPU, 0.8b (default) or 4b
+    ollama:<model>                 LOCAL: any image-capable Ollama model, JSON answer + P(yes) from logprobs
+                                   e.g. ollama:qwen3-vl:4b   ollama:qwen3.5:2b
     mock                           deterministic colour heuristic (tests only)
 """
 from __future__ import annotations
@@ -42,6 +44,11 @@ def make_verifier(spec: str, engine: str = "torch", threads: int = 0,
         from .vega import VegaVerifier
         return VegaVerifier(size=rest, device=ov_device.lower() if ov_device.lower() in ("cpu", "cuda", "mps") else "cpu",
                             threads=threads)
+    if kind == "ollama":
+        from .ollama import OllamaVerifier
+        import os
+        return OllamaVerifier(rest, host=os.environ.get("OLLAMA_HOST", "http://localhost:11434"),
+                              threads=threads, timeout_s=float(os.environ.get("OLLAMA_TIMEOUT", "180")))
     if kind == "mock":
         from .mock import MockVerifier
         return MockVerifier()

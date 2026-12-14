@@ -12,6 +12,7 @@ import uuid
 import shutil
 import time
 import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
 from datetime import datetime
 from types import GeneratorType
@@ -508,7 +509,16 @@ def _status_badge() -> FT:
 # ─────────────────────────────────────────────────────────────────────────────
 _MAX_UPLOAD_MB = 500
 
+@asynccontextmanager
+async def _lifespan(_app):
+    """Runs only in the process that serves (see _warmup).  A lifespan handler,
+    not on_startup: Starlette 1.0 removed Router.on_startup."""
+    _start_model_warmup()
+    yield
+
+
 app, rt = fast_app(
+    lifespan=_lifespan,
     max_upload_size=_MAX_UPLOAD_MB * 1024 * 1024,
     hdrs=(
         Theme.slate.headers(),
@@ -521,7 +531,6 @@ app, rt = fast_app(
     pico=False,
     bodykw={"style": "margin:0;background:#080910;overflow:hidden"},
 )
-app.router.on_startup.append(_start_model_warmup)    # serving process only (see _warmup)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

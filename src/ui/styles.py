@@ -978,6 +978,13 @@ document.addEventListener('DOMContentLoaded', function() {
     .then(function(d){ _setNavStreamBtn(d.running || false); })
     .catch(function(){ window._streamRunning = false; });
 
+  _pollReadiness();
+  // A saved or switched mission may need its request parsed again
+  document.body.addEventListener('htmx:afterRequest', function(e) {
+    var path = (e.detail && e.detail.pathInfo && e.detail.pathInfo.requestPath) || '';
+    if (path.indexOf('/missions') === 0 && (e.detail.requestConfig || {}).verb !== 'get') _pollReadiness();
+  });
+
 }); // DOMContentLoaded
 
 
@@ -1140,11 +1147,35 @@ function _setNavStreamBtn(running) {
   }
 }
 
+// ── Readiness: Start stays "Preparing…" until models are loaded and the ──────
+// mission request is parsed; the reason is shown next to the button.
+function _pollReadiness() {
+  if (window._readyPollId) return;
+  var tick = function() {
+    fetch('/readiness').then(function(r){ return r.json(); }).then(function(d) {
+      var btn = document.getElementById('navbar-stream-btn');
+      var ind = document.getElementById('ready-ind');
+      window._taeReady = !!d.ready;
+      if (btn && !window._streamRunning) {
+        btn.disabled = !d.ready;
+        btn.style.opacity = d.ready ? '' : '0.55';
+        btn.title = d.ready ? '' : d.text;
+        btn.lastChild.textContent = d.ready ? ' Start' : ' Preparing…';
+      }
+      if (ind) { ind.textContent = d.text || ''; ind.style.display = d.ready ? 'none' : ''; }
+      if (d.ready) { clearInterval(window._readyPollId); window._readyPollId = null; }
+    }).catch(function(){});
+  };
+  tick();
+  window._readyPollId = setInterval(tick, 1500);
+}
+
 // ── Navbar Start/Stop click ───────────────────────────────────────────────────
 // Reads stream URL from localStorage (set when user typed in drawer).
 // Falls back to opening Mission settings if no URL is stored.
 function navStreamToggle() {
   if (window._streamRunning) { stopStream(); return; }
+  if (window._taeReady === false) { _pollReadiness(); return; }
   startStream(null);
 }
 
@@ -1239,6 +1270,8 @@ function startStream(event) {
           })
           .catch(function(){});
       }, 2000);
+    } else if (/loading|Reading the mission/.test(d.error || '')) {
+      _pollReadiness();          // not ready after all: show why on the button, no alert
     } else {
       alert('Stream error: ' + d.error);
     }

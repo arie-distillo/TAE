@@ -702,6 +702,8 @@ def _navbar(ingested: bool = False, frame_count: int = 0, mission=None) -> FT:
             id="upload-ind",
             cls="htmx-indicator",
         ),
+        Span("", id="ready-ind", cls="pulse-txt",
+             style="font-size:11px;margin-left:8px;display:none"),
         Div(cls="sep"),
         _panel_toolbar(),
         Span(
@@ -1496,6 +1498,23 @@ def serve_hls(filename: str):
 
     return FileResponse(str(hls_file), media_type=mime,
                         headers={"Cache-Control": "no-cache"})
+
+
+@rt("/readiness")
+def readiness():
+    """Whether a stream can start now: models loaded and the mission request parsed.
+    Polled by the navbar while its Start button shows "Preparing…"."""
+    if stream_mgr.running:
+        return {"ready": True, "text": ""}
+    if not _warmup["started"]:
+        _start_model_warmup()
+    if not _warmup["ready"].is_set():
+        secs  = time.time() - _warmup["t0"]
+        parts = ", ".join(f"{k} {v.split(' (')[0]}" for k, v in _warmup["parts"].items())
+        return {"ready": False, "text": f"Loading models: {parts} · {secs:.0f} s"}
+    if _mission_not_ready():
+        return {"ready": False, "text": "Reading the mission request…"}
+    return {"ready": True, "text": ""}
 
 
 @rt("/serve_stream_frame")

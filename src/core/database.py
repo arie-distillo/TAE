@@ -24,11 +24,17 @@ class TacticalDatabase:
         self.db         = lancedb.connect(path)
         self.table_name = "theater_index"
         self.table      = None
+        # Frame rows by parent_path, without vectors: read from the table once, then
+        # kept up to date by the writes below.  The stream looks up one frame per
+        # detection and ingestion asks "already indexed?" per frame; both used to
+        # read the whole table each time, so every frame cost more than the last.
+        self._by_parent: dict[str, list[dict]] | None = None
 
     def reconnect(self, lancedb_path: str) -> None:
         """Switch to a different mission's LanceDB directory."""
         self.db    = lancedb.connect(lancedb_path)
         self.table = None
+        self._by_parent = None
 
     def initialize_table(self, vector_dim: int = 512) -> None:
         schema = pa.schema([
@@ -65,6 +71,7 @@ class TacticalDatabase:
             self.table = self.db.create_table(self.table_name, schema=schema)
         else:
             self.table = self.db.open_table(self.table_name)
+        self._by_parent = None              # reloaded on the next lookup
 
     def add_observation(
         self,
@@ -89,7 +96,7 @@ class TacticalDatabase:
         tile_x, tile_y  : tile top-left corner in parent frame pixels
         tile_w, tile_h  : tile dimensions in pixels
         """
-        self.table.add([{
+        self._add_one([{
             "vector":      vector.tolist() if hasattr(vector, 'tolist') else vector,
             "image_path":  str(tile_path),
             "parent_path": str(telemetry['full_path']),
@@ -116,6 +123,47 @@ class TacticalDatabase:
         """Write all tile rows for one frame in a single LanceDB call."""
         if rows:
             self.table.add(rows)
+            self._cache_rows(rows)
+
+    def _add_one(self, rows: list[dict]) -> None:
+        self.table.add(rows)
+        self._cache_rows(rows)
+
+    # ── frame cache ───────────────────────────────────────────────────────────
+    def _load_cache(self) -> dict[str, list[dict]]:
+        if self._by_parent is None:
+            by: dict[str, list[dict]] = {}
+            if self.table is not None:
+                try:
+                    df = self.table.to_pandas().drop(columns=["vector"], errors="ignore")
+                    for r in df.to_dict(orient="records"):
+                        by.setdefault(r["parent_path"], []).append(r)
+                except Exception as e:
+                    logger.error("frame cache load failed: %s", e)
+            self._by_parent = by
+        return self._by_parent
+
+    def _cache_rows(self, rows: list[dict]) -> None:
+        if self._by_parent is None:
+            return                      # not loaded yet: the first load reads these rows
+        for r in rows:
+            r = {k: v for k, v in r.items() if k != "vector"}
+            self._by_parent.setdefault(r["parent_path"], []).append(r)
+
+    def compact(self) -> None:
+        """Merge the small fragments a stream leaves (one per appended frame)."""
+        if self.table is not None:
+            try:
+                self.table.optimize()
+            except Exception as e:
+                logger.debug("compact skipped: %s", e)
+
+    def indexed_parents(self) -> set[str]:
+        """Frames already in the index (no table read after the first call)."""
+        return set(self._load_cache())
+
+    def is_indexed(self, parent_path: str) -> bool:
+        return parent_path in self._load_cache()
 
     def semantic_search(
         self,
@@ -169,9 +217,4 @@ class TacticalDatabase:
         """
         if self.table is None:
             return []
-        try:
-            df = self.table.to_pandas()
-            return df[df["parent_path"] == parent_path].to_dict(orient="records")
-        except Exception as e:
-            logger.error("get_tiles_for_frame failed: %s", e)
-            return []
+        return [dict(r) for r in self._load_cache().get(parent_path, [])]

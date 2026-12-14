@@ -325,3 +325,23 @@ def test_track_vlm_waits_while_deferred_but_clicks_run(tmp_path, monkeypatch):
     while w.state["a"]["status"] == "queued" and time.time() < t_end:
         time.sleep(0.05)
     assert w.state["a"]["status"] == "confirmed"
+
+
+def test_frame_index_lookups_do_not_reread_the_table(tmp_path, monkeypatch):
+    from core.database import TacticalDatabase
+    db = TacticalDatabase(str(tmp_path)); db.initialize_table(8)
+    def row(i):
+        return {"vector": np.zeros(8, np.float32), "image_path": "x", "parent_path": f"/f/{i}.jpg",
+                "tile_x": 0, "tile_y": 0, "tile_w": 100, "tile_h": 100, "lat": 1.0, "lon": 2.0,
+                "alt_m": 30.0, "gimbal_yaw": 0.0, "gsd_cm_px": 1.0,
+                **{f"fp_{c}_{a}": 0.0 for c in ("nw", "ne", "se", "sw") for a in ("lat", "lon")}}
+    db.add_observations_batch([row(0)])
+    assert db.is_indexed("/f/0.jpg")                         # first lookup loads the table once
+    reads = []
+    monkeypatch.setattr(db.table, "to_pandas", lambda *a, **k: reads.append(1))
+    db.add_observations_batch([row(1)])
+    assert db.is_indexed("/f/1.jpg") and db.get_tiles_for_frame("/f/1.jpg")[0]["tile_w"] == 100
+    assert "vector" not in db.get_tiles_for_frame("/f/0.jpg")[0]
+    assert reads == []
+    fresh = TacticalDatabase(str(tmp_path)); fresh.initialize_table(8)
+    assert fresh.indexed_parents() == {"/f/0.jpg", "/f/1.jpg"}

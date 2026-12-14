@@ -126,13 +126,7 @@ def run_ingestion(
     )
 
     # Build set of already-indexed parent paths — DB is the source of truth
-    already_indexed: set[str] = set()
-    if db.table is not None:
-        try:
-            df = db.table.to_pandas()
-            already_indexed = set(df["parent_path"].unique())
-        except Exception:
-            pass
+    already_indexed: set[str] = db.indexed_parents() if db.table is not None else set()
 
     tiles_ok       = 0
     frames_failed  = 0

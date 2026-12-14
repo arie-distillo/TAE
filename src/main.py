@@ -3106,6 +3106,7 @@ stream_mgr.init(_stream_on_frames, _stream_on_analyse, _stream_on_frame_telem)
 
 def _stream_on_end(frames: int) -> None:
     """The source ended (end of file, or the live feed dropped)."""
+    threading.Thread(target=db.compact, name="db-compact", daemon=True).start()
     _trace.event("run_end", frames=frames, od_done=_od_worker.done, od_skipped=_od_worker.skipped,
                  vlm_waiting=_track_vlm.pending())
     ts_str = datetime.now().strftime("%H:%M")

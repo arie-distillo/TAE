@@ -1,0 +1,23 @@
+# Line endings: the repository stores LF; each checkout uses the platform's
+# convention (CRLF on Windows with core.autocrlf=true, LF elsewhere).
+* text=auto
+
+*.py    text diff=python
+*.md    text diff=markdown
+*.txt   text
+*.json  text
+*.yaml  text
+*.yml   text
+*.html  text diff=html
+*.ipynb text
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+*.sh    text eol=lf
+
+*.jpg   binary
+*.jpeg  binary
+*.png   binary
+*.mp4   binary
+*.srt   text
+*.pt    binary
+*.lance binary

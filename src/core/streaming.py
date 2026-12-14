@@ -221,6 +221,11 @@ class StreamManager:
         cmd = ["ffmpeg", "-y", "-loglevel", FFMPEG_LOGLEVEL]
         if url.lower().startswith(("rtsp://", "rtsps://")):
             cmd += ["-rtsp_transport", "tcp"]
+        if self.is_file_source:
+            # Read a file at its native frame rate, as a live source would arrive.
+            # Without this ffmpeg reads it 2-3x faster than real time: the analysis
+            # falls behind the video and the transcode competes with the detector.
+            cmd += ["-re"]
         cmd += [
             "-i", url,
             # HLS output — always present for browser playback
@@ -275,6 +280,7 @@ class StreamManager:
         with self._lock:
             self._proc    = proc
             self._running = True
+            self._ended   = False
 
         threading.Thread(target=self._read_stderr, args=(proc,), daemon=True).start()
 
@@ -310,6 +316,39 @@ class StreamManager:
             self._seg_consumers = set()       # registered again for the next start
 
         logger.info("Stream stopped.")
+
+    def _source_exited(self) -> bool:
+        """ffmpeg has ended: the file was read to its end or the live source dropped."""
+        with self._lock:
+            proc = self._proc
+        return proc is not None and proc.poll() is not None
+
+    def _finish_source(self) -> None:
+        """The source ended and every frame of it was handed on: mark the stream as
+        no longer running (results stay) and tell the app."""
+        with self._lock:
+            if not self._running:
+                return
+            self._running = False
+            self._ended   = True
+            self._proc    = None
+            self._seg_consumers = set()
+            frames = self._frame_count
+        logger.info("Source ended after %d frame(s).", frames)
+        cb = getattr(self, "_on_end", None)
+        if cb:
+            try:
+                cb(frames)
+            except Exception as exc:
+                logger.error("on_end error: %s", exc)
+
+    def set_on_end(self, cb) -> None:
+        self._on_end = cb
+
+    @property
+    def ended(self) -> bool:
+        with self._lock:
+            return bool(getattr(self, "_ended", False))
 
     @property
     def running(self) -> bool:
@@ -407,6 +446,9 @@ class StreamManager:
                         logger.error("on_analyse error: %s", exc)
             if stopping:
                 break
+            if self._source_exited() and not new:
+                self._finish_source()
+                break
             time.sleep(POLL_INTERVAL_S)
         logger.info("Frame processor thread exiting.")
 
@@ -443,13 +485,16 @@ class StreamManager:
                 )
 
             # A segment is complete when a newer sibling exists, or when it is
-            # old enough that ffmpeg has certainly finished writing it.
+            # old enough that ffmpeg has certainly finished writing it, or when
+            # ffmpeg has exited (end of the source).
+            source_done = self._source_exited()
             now = time.time()
             complete = [
                 s for s in segs
                 if s.name not in processed
                 and (
                     s is not segs[-1]
+                    or source_done
                     or now - s.stat().st_mtime > SEGMENT_DURATION_S + 2
                 )
             ]
@@ -459,6 +504,9 @@ class StreamManager:
                 processed.add(seg.name)
                 self.segment_done("telemetry", seg)
 
+            if source_done and not complete:
+                self._finish_source()
+                break
             if stopping:
                 break
             time.sleep(POLL_INTERVAL_S)

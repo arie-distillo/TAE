@@ -130,7 +130,7 @@ Cross-tile NMS and the minimum box side (8 px) are unchanged. Geolocation change
 
 ### 8. Tracking (`track_stage`)
 
-Velocity-aware nearest-neighbour association per `canonical_label`, with track IDs derived from each track's first detection, so the IDs stay stable when the stream rebuilds the tracks after each frame. Motion is extrapolated over at most `TRACK_MAX_GAP_FRAMES` (4) sampling intervals; after a longer gap only a detection at the same place (5 m) joins a track. Without this limit the cold-start gate (30 m/s × gap) linked different parked cars seen 69 s apart.
+Velocity-aware nearest-neighbour association per `canonical_label`, with track IDs derived from each track's first detection, so the IDs stay stable when the stream rebuilds the tracks after each frame. Motion is extrapolated over at most `TRACK_MAX_GAP_FRAMES` (4) sampling intervals; after a longer gap a track is matched only where it was last seen (5 m). Without this limit the cold-start gate (30 m/s × gap) linked different parked cars seen 69 s apart.
 
 ### 9. Per-track VLM (`ai/track_vlm.py`)
 
@@ -159,7 +159,7 @@ One detector call at a time, one VLM job at a time, and no queue that can grow w
 | Mission preparation | `_prepare_mission` | none | one background thread per mission change |
 | Background tiles (tiles mode only) | `BackgroundDetectionWorker` | unbounded (existing) | unchanged |
 
-The detector and the VLM never compute at the same time (`COMPUTE_LOCK` in `ai/detectors.py`): two torch calls in parallel threads of one process each start their own OpenMP thread team, and both then ran 5–60× slower (a 2 s detector call took 6–15 s, a 7 s check 59–110 s). A track check starts when no frame is running or waiting, and cannot be interrupted, so on the i5 a check delays the next frame by up to its own duration and the worker skips to the newest frame:
+The detector and the VLM never compute at the same time (`COMPUTE_LOCK` in `ai/detectors.py`): two torch calls in parallel threads of one process each start their own OpenMP thread team, and both then ran 5–60× slower (a 2 s detector call took 6–15 s, a 7 s check 59–110 s). A track check starts when no frame is running or waiting, and cannot be interrupted. While a live source runs, track checks are deferred to its end (`TRACK_VLM_IN_STREAM = defer`): in the first i5 run each check took 27–45 s and held up detection for 10–15 frames, which broke tracks apart. Clicks still run at once. A file source is read at its native rate (`ffmpeg -re`), and the end of the source is detected: the video panel then shows "source ended" and how many track checks remain. Without the deferral the schedule would be:
 
 ```
 time (s)        0     3     6     9     12
@@ -195,6 +195,8 @@ All settings live in `src/config.py` and can be overridden in `.env`. Settings r
 | `TRACK_VLM_HIDE_REJECTED` | True | Rejected tracks leave the map and panels |
 | `TRACK_VLM_CROP_PAD` | 0.20 | Crop margin as a share of the box's longer side |
 | `TRACK_VLM_QUEUE_MAX` | 50 | Pending track checks; the oldest are dropped first |
+| `TRACK_VLM_IN_STREAM` | `defer` | `defer`: track checks wait until a live source ends; `interleave`: between frames |
+| `INTENT_KEEP_ALIVE` | `10m` | How long Ollama keeps the intent model loaded after a request |
 | `INTENT_PROVIDER` | `ollama` | `ollama` or `openrouter` |
 | `INTENT_SCHEMA` | `slim` | `slim` or `full` (legacy, OpenRouter only) |
 | `INTENT_OLLAMA_MODEL` | `qwen3.5:2b` | Local intent model |

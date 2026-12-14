@@ -41,7 +41,22 @@ def set_mission_root(root: Path | None) -> None:
         _path = (Path(root) / "trace.jsonl") if root else None
 
 
+def mem() -> dict:
+    """Process RSS and system free memory in MB (psutil, if installed).  The models
+    take 8-10 GB in float32; when RAM runs short Windows pages them and every call
+    slows down several times, so od_done / vlm_done carry these numbers."""
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        return {"rss_mb": round(psutil.Process().memory_info().rss / 2**20),
+                "avail_mb": round(vm.available / 2**20), "ram_mb": round(vm.total / 2**20)}
+    except Exception:
+        return {}
+
+
 def event(ev: str, **fields) -> None:
+    if ev in ("od_done", "vlm_done", "vlm_click", "run_start", "run_end"):
+        fields.update(mem())
     rec = {"t": datetime.now().isoformat(timespec="milliseconds"), "ev": ev, **fields}
     with _lock:
         if _path is None:

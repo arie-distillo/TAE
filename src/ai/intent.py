@@ -633,7 +633,7 @@ class IntentClassifier:
             return
         import ollama
         ollama.Client(host=self.host, timeout=self.timeout_s).generate(
-            model=self.ollama_model, prompt="", keep_alive="30m")
+            model=self.ollama_model, prompt="", keep_alive=getattr(settings, "INTENT_KEEP_ALIVE", "10m"))
 
     def cached(self, user_query: str) -> ClassifiedQuery | None:
         with self._lock:
@@ -667,7 +667,8 @@ class IntentClassifier:
         client = ollama.Client(host=self.host, timeout=self.timeout_s)
         kw = {"think": False} if self._think_ok else {}
         args = dict(
-            model=self.ollama_model, format=SlimIntent.model_json_schema(), keep_alive="30m",
+            model=self.ollama_model, format=SlimIntent.model_json_schema(),
+            keep_alive=getattr(settings, "INTENT_KEEP_ALIVE", "10m"),
             messages=[{"role": "system", "content": SLIM_PROMPT},
                       {"role": "user", "content": user_query}],
             options={"temperature": 0, "num_predict": 256},

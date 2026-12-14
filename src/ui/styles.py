@@ -1227,7 +1227,12 @@ function startStream(event) {
               clearInterval(window._streamPollId);
               window._streamPollId = null;
               _setNavStreamBtn(false);
+              var lbl0 = document.getElementById('stream-live-label');
+              if (lbl0 && data.status_text) { lbl0.textContent = data.status_text; lbl0.style.color = 'var(--muted)'; }
+              refreshMap({ifChanged: true});
+              htmx.ajax('GET', '/detections_panel_content', {target: '#det-panel-list', swap: 'innerHTML'});
               var msgs = document.getElementById('tae-msgs');
+              if (msgs && data.chat_html) msgs.insertAdjacentHTML('beforeend', data.chat_html);
               if (msgs && data.frame_count > 0) {
                 var ts = new Date().toTimeString().slice(0,5);
                 msgs.insertAdjacentHTML('beforeend',
@@ -1236,6 +1241,11 @@ function startStream(event) {
                 if (typeof scrollChat === 'function') scrollChat();
               }
               return;
+            }
+            var lbl = document.getElementById('stream-live-label');
+            if (lbl && data.status_text) {
+              lbl.textContent = data.status_text;
+              lbl.style.color = data.source_ended ? 'var(--muted)' : '#f87171';
             }
             if (data.frame_seq !== window._streamFrameSeq) {   // a new frame was indexed
               window._streamFrameSeq = data.frame_seq;

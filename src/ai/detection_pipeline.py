@@ -860,8 +860,11 @@ class _TrackState:
  
     # ── Prediction ────────────────────────────────────────────────────────────
     def predict(self, ts_ms: float) -> tuple[float, float]:
-        """Constant-velocity position prediction at timestamp ts_ms."""
+        """Constant-velocity position prediction at timestamp ts_ms; beyond the gap
+        limit the last position (a stale track is only matched where it was seen)."""
         dt = (ts_ms - self.last_ts) / 1000.0
+        if abs(dt) > _max_gap_s():
+            return self.last_lat, self.last_lon
         return (
             self.last_lat + self.vel_lat * dt,
             self.last_lon + self.vel_lon * dt,

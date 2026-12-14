@@ -44,3 +44,4 @@ drongo-geo>=0.2,<0.3    # georeferencing (mistabra-labs/drongo); for drongo deve
 transformers>=4.57.0     # Qwen3-VL needs 4.57+; OmDet-Turbo 4.45+
 timm                     # OmDet-Turbo's Swin backbone
 accelerate
+psutil                   # memory figures in the per-frame trace

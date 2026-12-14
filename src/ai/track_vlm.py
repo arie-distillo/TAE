@@ -225,10 +225,11 @@ class TrackVLMWorker:
     def __init__(self, analyst=None, state: dict | None = None,
                  is_busy: Callable[[], bool] | None = None,
                  on_result: Callable[[str, dict], None] | None = None,
-                 backend=None) -> None:
+                 backend=None, is_deferred: Callable[[], bool] | None = None) -> None:
         self.analyst   = analyst
         self.state     = state if state is not None else {}
         self.is_busy   = is_busy or (lambda: False)
+        self.is_deferred = is_deferred or (lambda: False)   # track checks wait while True
         self.on_result = on_result
         self._backend  = backend
         self._heap: list[_Job] = []
@@ -236,6 +237,7 @@ class TrackVLMWorker:
         self._seq  = itertools.count()
         self._thread: threading.Thread | None = None
         self.generation = 0          # bumped by reset(): results of older jobs are discarded
+        self._running_track = False
 
     # ── configuration ─────────────────────────────────────────────────────────
     @property
@@ -317,7 +319,8 @@ class TrackVLMWorker:
         return job.result or {"text": "No answer.", "ms": 0}
 
     def pending(self) -> int:
-        return sum(1 for j in self._heap if j.kind == "track")
+        """Track checks not finished yet: queued plus the one running."""
+        return sum(1 for j in self._heap if j.kind == "track") + (1 if self._running_track else 0)
 
     def _trim(self) -> None:
         """Keep at most TRACK_VLM_QUEUE_MAX track jobs; drop the oldest (they can be
@@ -343,6 +346,7 @@ class TrackVLMWorker:
                 while not self._heap:
                     self._cv.wait()
                 job = heapq.heappop(self._heap)
+                self._running_track = job.kind == "track"   # counted as pending while it waits/runs
             if job.kind == "track":
                 t_end = time.monotonic() + _DETECTOR_WAIT_MAX_S
                 preempted = False
@@ -351,10 +355,17 @@ class TrackVLMWorker:
                         if self._heap and self._heap[0].prio < job.prio:
                             heapq.heappush(self._heap, job)
                             preempted = True
-                    if preempted or not self.is_busy() or time.monotonic() >= t_end:
+                    if preempted:
+                        break
+                    if self.is_deferred():
+                        t_end = time.monotonic() + _DETECTOR_WAIT_MAX_S
+                        time.sleep(0.25)
+                        continue
+                    if not self.is_busy() or time.monotonic() >= t_end:
                         break
                     time.sleep(0.05)
                 if preempted:
+                    self._running_track = False
                     continue
             try:
                 if job.kind == "track":
@@ -367,6 +378,8 @@ class TrackVLMWorker:
                     self.state[job.key] = {"status": "error", "reason": str(exc)[:120]}
                 job.result = {"text": f"VLM error: {exc}", "ms": 0}
             finally:
+                if job.kind == "track":
+                    self._running_track = False
                 if job.done is not None:
                     job.done.set()
 

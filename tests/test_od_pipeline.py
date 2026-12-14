@@ -284,3 +284,44 @@ def test_tracker_does_not_link_different_cars_across_a_long_gap(monkeypatch):
     # 3 s apart: motion is still extrapolated (a car moving 20 m/s)
     fast = dp.track_stage([_det_at("b", 42.2128, -71.3383), _det_at("c", 42.2128, -71.33757)])
     assert len(fast) == 1
+
+
+def test_stale_track_is_matched_where_it_was_seen_not_where_it_would_be(monkeypatch):
+    """i5 run: a moving car's track, unseen for 39 s, was extrapolated onto a parked
+    car and took its detection from the parked car's own track."""
+    from core.app_state import _state
+    monkeypatch.setitem(_state, "frame_timestamps",
+                        {"m1.jpg": 30_000.0, "m2.jpg": 33_000.0, "p1.jpg": 66_000.0, "p2.jpg": 72_000.0})
+    lon_per_m = 1 / (111_320 * math.cos(math.radians(42.2128)))
+    # moving east at 2 m/s: 33 s -> 72 s extrapolates 78 m east
+    m1 = _det_at("m1", 42.2128, -71.3374)
+    m2 = _det_at("m2", 42.2128, -71.3374 + 6 * lon_per_m)
+    parked_lon = -71.3374 + (6 + 78) * lon_per_m
+    p1 = _det_at("p1", 42.2128, parked_lon + 2.5 * lon_per_m)   # parked car, seen at 66 s
+    p2 = _det_at("p2", 42.2128, parked_lon)                      # the same car at 72 s
+    tracks = dp.track_stage([m1, m2, p1, p2])
+    by_first = {t.detections[0].det_id: [d.det_id for d in t.detections] for t in tracks}
+    assert by_first["p1"] == ["p1", "p2"] and by_first["m1"] == ["m1", "m2"]
+
+
+def test_track_vlm_waits_while_deferred_but_clicks_run(tmp_path, monkeypatch):
+    from config import settings
+    monkeypatch.setattr(settings, "OD_VERIFY", "track")
+    monkeypatch.setattr(settings, "TRACK_VLM_BACKEND", "local")
+    from ai.track_vlm import TrackVLMWorker
+    p = tmp_path / "f.jpg"; cv2.imwrite(str(p), np.full((100, 100, 3), 128, np.uint8))
+    live = threading.Event(); live.set()
+    w = TrackVLMWorker(state={}, backend=_StubVLM({}), is_deferred=live.is_set)
+
+    class P:
+        object_classes, attributes = ["car"], []
+
+    w.submit_tracks([_T("a", str(p))], P)
+    assert w.describe("d1", str(p), [10, 10, 30, 30], timeout_s=5)["text"] == "a red car"
+    time.sleep(0.5)
+    assert w.state["a"]["status"] == "queued"          # still deferred: the stream is live
+    live.clear()                                        # source ended
+    t_end = time.time() + 5
+    while w.state["a"]["status"] == "queued" and time.time() < t_end:
+        time.sleep(0.05)
+    assert w.state["a"]["status"] == "confirmed"

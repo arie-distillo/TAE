@@ -177,6 +177,7 @@ _track_vlm = TrackVLMWorker(
     analyst   = analyst,
     state     = _state["track_vlm"],
     is_busy   = lambda: detector_busy() or not _od_worker.idle(),   # a frame is running or waiting
+    is_deferred = lambda: settings.TRACK_VLM_IN_STREAM == "defer" and stream_mgr.running,
     on_result = _on_track_vlm_result,
 )
 
@@ -1314,7 +1315,8 @@ def stream_panel():
             ),
             Div(
                 Div(
-                    Span("● LIVE  PROCESSING", style="color:#f87171;font-size:10px;font-weight:700"),
+                    Span("● LIVE  PROCESSING", id="stream-live-label",
+                         style="color:#f87171;font-size:10px;font-weight:700"),
                     Span(f"{st['frame_count']} frames", id="stream-frame-count",
                          style="color:var(--muted);font-size:9px"),
                     style="display:flex;justify-content:space-between;padding:10px 14px 6px",
@@ -1552,8 +1554,21 @@ def stream_updates():
     pending = _state.pop("_stream_updates_pending", False)
     # Drain the chat queue — consume all pending messages in one response
     chat_msgs = _state.pop("stream_chat_queue", [])
+    src_running = stream_mgr.running
+    od_busy     = not _od_worker.idle()
+    vlm_waiting = _track_vlm.pending() if _track_vlm.enabled else 0
+    if src_running:
+        status_text = "● LIVE  PROCESSING"
+    elif od_busy or vlm_waiting:
+        parts = (["detecting the last frame"] if od_busy else []) + \
+                ([f"{vlm_waiting} track(s) waiting for the VLM"] if vlm_waiting else [])
+        status_text = "■ SOURCE ENDED · " + ", ".join(parts)
+    else:
+        status_text = "■ SOURCE ENDED · analysis complete"
     return {
-        "running":     stream_mgr.running,
+        "running":     src_running or od_busy or bool(vlm_waiting),   # keep refreshing until done
+        "source_ended": not src_running,
+        "status_text": status_text,
         "pending":     bool(pending),
         "frame_seq":   _state.get("stream_frame_seq", 0),
         "frame_count": stream_mgr.status()["frame_count"],
@@ -3087,6 +3102,22 @@ def _stream_on_analyse():
 
 
 stream_mgr.init(_stream_on_frames, _stream_on_analyse, _stream_on_frame_telem)
+
+
+def _stream_on_end(frames: int) -> None:
+    """The source ended (end of file, or the live feed dropped)."""
+    _trace.event("run_end", frames=frames, od_done=_od_worker.done, od_skipped=_od_worker.skipped,
+                 vlm_waiting=_track_vlm.pending())
+    ts_str = datetime.now().strftime("%H:%M")
+    _state.setdefault("stream_chat_queue", []).append(
+        f'<div class="msg sys"><span class="msg-time">{ts_str}</span>'
+        f'<div class="msg-bubble">⏹ Source ended after {frames} frames · '
+        f'{_od_worker.done} analysed, {_od_worker.skipped} skipped</div></div>'
+    )
+    _state["_stream_updates_pending"] = True
+
+
+stream_mgr.set_on_end(_stream_on_end)
 
 _startup()
 _PORT = int(os.environ.get("PORT", 8000))

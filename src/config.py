@@ -93,6 +93,10 @@ class Settings(BaseSettings):
     TRACK_VLM_HIDE_REJECTED:  bool = True  # drop rejected tracks from the map and panels
     TRACK_VLM_CROP_PAD:  float = 0.20      # crop = box + this share of its longer side (tight20)
     TRACK_VLM_QUEUE_MAX: int   = 50        # pending track checks; the oldest are dropped beyond this
+    TRACK_VLM_IN_STREAM: str   = "defer"   # defer: track checks wait until the live source ends
+    #                                        (a 30 s check would stop detection for 10 frames);
+    #                                        interleave: run them between frames. Clicks always run.
+    INTENT_KEEP_ALIVE:   str   = "10m"     # Ollama keeps the intent model this long after a request
 
     # ── AI — Mission intent ────────────────────────────────────────────────────
     INTENT_PROVIDER:     str   = "ollama"   # ollama (local text LLM) | openrouter (INTENT_MODEL)

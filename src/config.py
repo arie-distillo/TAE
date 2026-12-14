@@ -84,7 +84,9 @@ class Settings(BaseSettings):
     LOCAL_VLM_MODEL:    str   = "Qwen/Qwen3-VL-2B-Instruct"
     LOCAL_VLM_THREADS:  int   = 8          # ~7 s per crop on the i5 at 8 threads; 4 was 3x slower.
     #                                        Checks wait for an idle detector, so they rarely overlap
-    LOCAL_VLM_DTYPE:    str   = "float32"  # bfloat16 only on CPUs with AVX-512 / AMX
+    # float32 (~8 GB, any CPU) | bfloat16 (~half; fast only with AVX512-BF16/AMX) |
+    # auto (bfloat16 where the CPU computes it natively, otherwise float32)
+    LOCAL_VLM_DTYPE:    str   = "auto"
     TRACK_MAX_GAP_FRAMES: int  = 4         # tracks extrapolate motion over at most this many
     #                                        sampling intervals; after a longer gap only a
     #                                        detection at the same place (STATIC gate) joins

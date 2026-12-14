@@ -33,6 +33,9 @@
 
 - [] detection of tiny objects (for now: `OD_INPUT_MODE=tiles` runs OmDet on 640 px tiles)
 - [] Faster local VLM for the per-track check: Qwen3-VL-2B int8/int4 via OpenVINO or llama.cpp's own server (2-4x plausible, not measured; now ~7 s per crop on the i5 in float32)
+  - 2026-12-14, measured with tools/vlm_dtype_check.py on the 233-crop verifier set (cloud CPU with AVX512-BF16, 2 cores):
+    bfloat16 187/233 correct, 1.5 s/crop; torch dynamic int8 (per-tensor and per-channel, with or without the vision tower) 136/233, flips 101 verdicts -> unusable (activation outliers).
+    LOCAL_VLM_DTYPE=auto now picks bfloat16 on such CPUs. For the i5 (no native bf16), next candidate: llama.cpp GGUF Q8_0 server with logprobs (block-wise quantization handles outliers).
 - [] Colour / attribute questions of the per-track VLM: not yet measured on real footage
 - [] Real footage with non-COCO objects, for the detector and the VLM
 - [] Native i5 timing of the intent parser with Ollama `qwen3.5:2b`

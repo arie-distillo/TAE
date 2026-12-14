@@ -410,3 +410,14 @@ def test_frame_index_lookups_do_not_reread_the_table(tmp_path, monkeypatch):
     assert reads == []
     fresh = TacticalDatabase(str(tmp_path)); fresh.initialize_table(8)
     assert fresh.indexed_parents() == {"/f/0.jpg", "/f/1.jpg"}
+
+
+def test_vlm_dtype_resolution(monkeypatch):
+    from ai import track_vlm as tv
+    monkeypatch.setattr(tv, "cpu_has_fast_bf16", lambda: False)
+    assert tv.resolve_vlm_dtype("auto") == "float32"
+    assert tv.resolve_vlm_dtype("float32") == "float32"
+    monkeypatch.setattr(tv, "cpu_has_fast_bf16", lambda: True)
+    assert tv.resolve_vlm_dtype("auto") == "bfloat16"
+    with pytest.raises(ValueError):
+        tv.resolve_vlm_dtype("int8")

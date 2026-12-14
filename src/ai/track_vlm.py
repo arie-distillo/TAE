@@ -83,6 +83,38 @@ DESCRIBE_PROMPT = ("This is a crop from a top-down (nadir) drone image. In one s
 # Backends
 # ─────────────────────────────────────────────────────────────────────────────
 
+def cpu_has_fast_bf16() -> bool:
+    """True when the CPU computes bfloat16 natively (AVX512-BF16 or AMX)."""
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8") as f:
+            flags = f.read()
+        return " avx512_bf16" in flags or " amx_bf16" in flags
+    except OSError:                       # Windows / macOS: no cpuinfo; assume not
+        return False
+
+
+def resolve_vlm_dtype(name: str) -> str:
+    """LOCAL_VLM_DTYPE → the dtype actually used.
+
+    float32   full precision, about 8 GB for Qwen3-VL-2B; any CPU
+    bfloat16  about half the memory; fast only on CPUs with AVX512-BF16 or AMX
+              (measured: same verdicts as float32 on the verifier set), very slow without
+    auto      bfloat16 where the CPU computes it natively, otherwise float32
+
+    (int8 dynamic quantization was tried and is not offered: it changed 101 of 233
+    verdicts on the verifier set; see tools/vlm_dtype_check.py.)
+    """
+    name = (name or "float32").lower()
+    if name == "auto":
+        return "bfloat16" if cpu_has_fast_bf16() else "float32"
+    if name not in ("float32", "bfloat16"):
+        raise ValueError(f"LOCAL_VLM_DTYPE={name!r}: use float32, bfloat16 or auto")
+    if name == "bfloat16" and not cpu_has_fast_bf16():
+        logger.warning("LOCAL_VLM_DTYPE=bfloat16 on a CPU without AVX512-BF16/AMX is very "
+                       "slow; use float32 or auto")
+    return name
+
+
 class LocalVLM:
     """Qwen3-VL-2B (or another transformers image-text model) on the CPU."""
 
@@ -92,6 +124,7 @@ class LocalVLM:
         self.threads  = settings.LOCAL_VLM_THREADS if threads is None else threads
         self.dtype    = dtype or settings.LOCAL_VLM_DTYPE
         self._model = self._proc = self._torch = None
+        self.mode   = self.dtype                  # the dtype actually used, set by load()
         self._lock = threading.Lock()
 
     @property
@@ -109,16 +142,15 @@ class LocalVLM:
             except ImportError:                                # older transformers
                 from transformers import AutoModelForVision2Seq as _Auto
             t0 = time.perf_counter()
-            dt = getattr(torch, self.dtype)
-            if dt == torch.bfloat16 and "AVX512" not in str(torch.backends.cpu.get_cpu_capability()):
-                logger.warning("LOCAL_VLM_DTYPE=bfloat16 on a CPU without AVX-512 is very slow; "
-                               "use float32")
+            mode = resolve_vlm_dtype(self.dtype)
+            dt = getattr(torch, mode)
             from ai.detectors import hf_load
             self._proc  = hf_load(AutoProcessor, self.model_id)
             try:
                 model = hf_load(_Auto, self.model_id, dtype=dt)
             except TypeError:                                  # transformers < 4.56
                 model = hf_load(_Auto, self.model_id, torch_dtype=dt)
+            self.mode = mode
             self._model = model.eval()
             ip = getattr(self._proc, "image_processor", None)
             if ip is not None and hasattr(ip, "do_image_splitting"):
@@ -127,7 +159,8 @@ class LocalVLM:
             self._yes = self._first_ids(tok, ["Yes", " Yes", "yes", " yes"])
             self._no  = self._first_ids(tok, ["No", " No", "no", " no"])
             self._torch = torch
-            logger.info("Local VLM %s loaded (%s) in %.1f s", self.model_id, self.dtype,
+            logger.info("Local VLM %s loaded (%s%s) in %.1f s", self.model_id, mode,
+                        "" if mode == self.dtype else f", from {self.dtype}",
                         time.perf_counter() - t0)
 
     @staticmethod

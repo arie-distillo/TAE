@@ -304,6 +304,71 @@ def test_stale_track_is_matched_where_it_was_seen_not_where_it_would_be(monkeypa
     assert by_first["p1"] == ["p1", "p2"] and by_first["m1"] == ["m1", "m2"]
 
 
+def _car_frame(path, cars):
+    """A grey road frame with flat-coloured cars: cars = [(bbox, bgr), ...]."""
+    img = np.full((200, 400, 3), 140, np.uint8)
+    for (x1, y1, x2, y2), bgr in cars:
+        img[y1:y2, x1:x2] = bgr
+    cv2.imwrite(str(path), img)
+
+
+def _car_det(name, path, bbox, lat, lon):
+    d = dp.Detection(det_id=name, parent_path=str(path), tile_x=0, tile_y=0, tile_w=400,
+                     tile_h=200, bbox_tile=list(bbox), bbox_frame=list(bbox),
+                     label="car", confidence=0.6)
+    d.lat, d.lon = lat, lon
+    return d
+
+
+@pytest.mark.parametrize("assign,appearance,swapped", [
+    ("greedy", False, True),     # the old tracker
+    ("global", False, True),     # positions alone favour the swap here
+    ("greedy", True,  False),
+    ("global", True,  False),
+])
+def test_white_and_dark_cars_passing_are_not_swapped(tmp_path, monkeypatch,
+                                                     assign, appearance, swapped):
+    """cars mission, 66 s: a white SUV and a dark car close together; the white one
+    was detected first and took the dark car's track.  Here: frame 1 has the dark
+    car at 0 m and the white one at 20 m; 3 s later the white car is at 8 m and the
+    dark one at 9 m.  By position alone the swap is the cheaper pairing."""
+    from core.app_state import _state
+    monkeypatch.setattr(dp.settings, "TRACK_ASSIGN", assign)
+    monkeypatch.setattr(dp.settings, "TRACK_APPEARANCE", appearance)
+    monkeypatch.setitem(_state, "frame_timestamps", {"f1.jpg": 0.0, "f2.jpg": 3000.0})
+    DARK, WHITE = (35, 35, 35), (250, 250, 250)
+    f1, f2 = tmp_path / "f1.jpg", tmp_path / "f2.jpg"
+    _car_frame(f1, [((50, 80, 110, 120), DARK), ((250, 80, 310, 120), WHITE)])
+    _car_frame(f2, [((130, 80, 190, 120), WHITE), ((200, 80, 260, 120), DARK)])
+    lon_per_m = 1 / (111_320 * math.cos(math.radians(42.2128)))
+    lon = lambda m: -71.3370 + m * lon_per_m                       # noqa: E731
+    dets = [
+        _car_det("dark1",  f1, (50, 80, 110, 120),  42.2128, lon(0)),
+        _car_det("white1", f1, (250, 80, 310, 120), 42.2128, lon(20)),
+        _car_det("white2", f2, (130, 80, 190, 120), 42.2128, lon(8)),   # listed first
+        _car_det("dark2",  f2, (200, 80, 260, 120), 42.2128, lon(9)),
+    ]
+    tracks = {t.detections[0].det_id: [d.det_id for d in t.detections]
+              for t in dp.track_stage(dets)}
+    if swapped:
+        assert tracks == {"dark1": ["dark1", "white2"], "white1": ["white1", "dark2"]}
+    else:
+        assert tracks == {"dark1": ["dark1", "dark2"], "white1": ["white1", "white2"]}
+
+
+def test_colour_signature_separates_white_from_dark_but_not_dark_from_dark(tmp_path):
+    p = tmp_path / "f.jpg"
+    _car_frame(p, [((10, 10, 70, 50), (30, 30, 30)), ((100, 10, 160, 50), (70, 70, 70)),
+                   ((200, 10, 260, 50), (245, 245, 245))])
+    dark1 = dp._colour_hist(_car_det("a", p, (10, 10, 70, 50), 0, 0))
+    dark2 = dp._colour_hist(_car_det("b", p, (100, 10, 160, 50), 0, 0))
+    white = dp._colour_hist(_car_det("c", p, (200, 10, 260, 50), 0, 0))
+    limit = dp.settings.TRACK_COLOUR_MAX
+    assert dp._colour_dist(dark1, dark2) < limit < dp._colour_dist(dark1, white)
+    # no frame image: no signature, the tracker falls back to position only
+    assert dp._colour_hist(_car_det("d", tmp_path / "gone.jpg", (10, 10, 70, 50), 0, 0)) is None
+
+
 def test_track_vlm_waits_while_deferred_but_clicks_run(tmp_path, monkeypatch):
     from config import settings
     monkeypatch.setattr(settings, "OD_VERIFY", "track")

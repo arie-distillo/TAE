@@ -14,6 +14,7 @@ tqdm
 opencv-python-headless   # headless: no display needed on server
 pillow
 numpy
+scipy                    # tracker: per-frame assignment (linear_sum_assignment)
 
 # ── Database & Geospatial ─────────────────────────────────────────────────────
 lancedb

@@ -12,7 +12,7 @@ Stages (docs/od-pipeline-design.md):
                  (ai/track_vlm.py).  OD_VERIFY=detection: the old per-detection
                  remote VLM batch (vlm_verify_stage)
   4. geolocate   pixel -> ground through the plane homography of the tile footprint
-  5. track       velocity-aware nearest-neighbour tracker (track_stage)
+  5. track       velocity-aware tracker with per-frame assignment and colour/size cues (track_stage)
 
 detect_candidates() runs stages 1-4 and is shared by the query, auto-analysis
 and streaming paths.  The CLIP tile pre-filter is gone: with one detector call per
@@ -857,6 +857,10 @@ class _TrackState:
     # Velocity in degrees/second (updated via EMA after each association)
     vel_lat  : float = 0.0
     vel_lon  : float = 0.0
+
+    # Appearance: running colour signature and the ground areas seen (m²)
+    hist     : object = None
+    areas    : list   = field(default_factory=list)
  
     # ── Prediction ────────────────────────────────────────────────────────────
     def predict(self, ts_ms: float) -> tuple[float, float]:
@@ -906,6 +910,21 @@ class _TrackState:
         self.last_lon = det.lon
         self.last_ts  = ts_ms
         self.dets.append(det)
+        self.add_appearance(det)
+
+    def add_appearance(self, det) -> None:
+        if not getattr(settings, "TRACK_APPEARANCE", True):
+            return
+        h = _colour_hist(det)
+        if h is not None:
+            self.hist = h if self.hist is None else 0.5 * self.hist + 0.5 * h
+        a = _ground_area_m2(det)
+        if a:
+            self.areas.append(a)
+
+    @property
+    def area_m2(self) -> float | None:
+        return float(np.median(self.areas)) if self.areas else None
  
     # ── Estimated ground speed ─────────────────────────────────────────────────
     @property
@@ -916,6 +935,109 @@ class _TrackState:
         )
  
  
+# ── Appearance cues ───────────────────────────────────────────────────────────
+# Computed once per detection and cached on it: track_stage() re-runs over the
+# whole session history after every streamed frame.
+
+_IMG_CACHE: dict = {}          # parent_path → BGR image (last few frames only)
+
+
+def _frame_image(path: str):
+    img = _IMG_CACHE.get(path)
+    if img is None:
+        img = cv2.imread(path, cv2.IMREAD_COLOR)
+        if img is None:
+            return None
+        if len(_IMG_CACHE) >= 4:
+            _IMG_CACHE.pop(next(iter(_IMG_CACHE)))
+        _IMG_CACHE[path] = img
+    return img
+
+
+def _colour_hist(det):
+    """Colour signature of the box's inner part (the outer 15 % on each side is
+    mostly road): [share of bright pixels (L>200), share of dark pixels (L<70),
+    median a, median b] in OpenCV Lab.  None when the frame image is gone.
+
+    Lightness shares rather than a full histogram: on drone footage the same car
+    changes a lot with sun and viewing angle (a dark roof in sunlight reads grey),
+    but a white or silver car keeps a large share of very bright pixels and a dark
+    one almost none.  Median a/b separates coloured cars (red, blue) and grass."""
+    if hasattr(det, "_hist"):
+        return det._hist
+    h = None
+    img = _frame_image(det.parent_path)
+    if img is not None and det.bbox_frame:
+        x1, y1, x2, y2 = (int(round(v)) for v in det.bbox_frame)
+        H, W = img.shape[:2]
+        dx, dy = (x2 - x1) * 0.15, (y2 - y1) * 0.15
+        x1, x2 = max(0, int(x1 + dx)), min(W, int(x2 - dx))
+        y1, y2 = max(0, int(y1 + dy)), min(H, int(y2 - dy))
+        if x2 - x1 >= 3 and y2 - y1 >= 3:
+            lab = cv2.cvtColor(img[y1:y2, x1:x2], cv2.COLOR_BGR2LAB).reshape(-1, 3)
+            L = lab[:, 0]
+            h = np.array([(L > 200).mean(), (L < 70).mean(),
+                          float(np.median(lab[:, 1])), float(np.median(lab[:, 2]))],
+                         dtype=np.float32)
+    det._hist = h
+    return h
+
+
+def _colour_dist(a, b) -> float:
+    """0 = same look; about 0.5 already differs; white vs dark is above 0.6."""
+    return float(2.0 * abs(a[0] - b[0]) + 0.5 * abs(a[1] - b[1])
+                 + (abs(a[2] - b[2]) + abs(a[3] - b[3])) / 40.0)
+
+
+def _ground_area_m2(det):
+    """Ground area of the box (m²) from its four corners on the frame footprint.
+    None when there is no footprint or the box touches the frame edge (cut off)."""
+    if hasattr(det, "_area"):
+        return det._area
+    area = None
+    x1, y1, x2, y2 = det.bbox_tile
+    edge = 2
+    if det.fp_nw_lat and det.tile_w and det.tile_h and not (
+            x1 <= edge or y1 <= edge or x2 >= det.tile_w - edge or y2 >= det.tile_h - edge):
+        tile = {"tile_w": det.tile_w, "tile_h": det.tile_h,
+                **{k: getattr(det, k) for k in (
+                    "fp_nw_lat", "fp_nw_lon", "fp_ne_lat", "fp_ne_lon",
+                    "fp_se_lat", "fp_se_lon", "fp_sw_lat", "fp_sw_lon")}}
+        try:
+            pts = [pixel_to_geo(tile, u, v) for u, v in
+                   ((x1, y1), (x2, y1), (x2, y2), (x1, y2))]
+            lat0 = pts[0][0]
+            xy = [((lo - pts[0][1]) * _m_per_deg_lon(lat0), (la - lat0) * _M_PER_DEG_LAT)
+                  for la, lo in pts]
+            a = 0.5 * abs(sum(xy[i][0] * xy[(i + 1) % 4][1] - xy[(i + 1) % 4][0] * xy[i][1]
+                              for i in range(4)))
+            area = a if a > 0 else None
+        except Exception:
+            area = None
+    det._area = area
+    return area
+
+
+def _appearance_cost(st: "_TrackState", det):
+    """(cost, allowed) of det joining st on looks alone."""
+    if not getattr(settings, "TRACK_APPEARANCE", True):
+        return 0.0, True
+    cost = 0.0
+    h = _colour_hist(det)
+    if h is not None and st.hist is not None:
+        cd = _colour_dist(st.hist, h)
+        if cd > float(getattr(settings, "TRACK_COLOUR_MAX", 0.5)):
+            return 0.0, False
+        cost += float(getattr(settings, "TRACK_COLOUR_WEIGHT", 1.0)) * cd
+    a, ta = _ground_area_m2(det), st.area_m2
+    if a and ta:
+        r = abs(math.log(a / ta))
+        if r > math.log(float(getattr(settings, "TRACK_SIZE_MAX_RATIO", 2.5))):
+            return 0.0, False
+        cost += float(getattr(settings, "TRACK_SIZE_WEIGHT", 0.3)) * r
+    return cost, True
+
+
 def _frame_ts_ms(det) -> float:
     """
     Look up the sampled-frame timestamp for a detection.
@@ -961,10 +1083,15 @@ def track_stage(confirmed: list, color: str = "#4ade80") -> list:
     2. Within each label group, sort detections by timestamp.
     3. For each detection (in time order), score it against every open track:
          predicted_pos = last_pos + velocity × Δt
-         score         = haversine(predicted_pos, det_pos)
+         dist          = haversine(predicted_pos, det_pos)
          gate          = STATIC_GATE + speed × Δt × 1.5   (warm)
                        = STATIC_GATE + MAX_COLD_SPEED × Δt  (cold-start)
-       Associate to the closest track within its gate (greedy nearest-neighbour).
+       A pair is admissible when dist < gate and, with TRACK_APPEARANCE, the
+       colour signature and ground size are compatible (see _appearance_cost).
+       TRACK_ASSIGN=global: all detections of a frame are paired with the open
+       tracks at once, minimising the sum of dist/gate + appearance cost
+       (Hungarian).  TRACK_ASSIGN=greedy: each detection takes the nearest
+       admissible track (the old behaviour).
     4. Unmatched detections start new tracks.
     5. After all detections are processed, convert _TrackState → Track.
  
@@ -995,50 +1122,89 @@ def track_stage(confirmed: list, color: str = "#4ade80") -> list:
         by_label[group_key].append(det)
 
     all_tracks: list = []
+    assign = str(getattr(settings, "TRACK_ASSIGN", "global")).lower()
  
     for label, dets in by_label.items():
         # Process in temporal order so velocity estimates are causal
         dets.sort(key=lambda d: (d._ts_ms, d.parent_path))
  
         open_tracks: list[_TrackState] = []
- 
-        for det in dets:
-            ts = det._ts_ms
- 
-            best_st   : _TrackState | None = None
-            best_dist : float              = float("inf")
- 
-            for st in open_tracks:
-                # Skip if this detection comes from the same frame as the
-                # track's last hit (same physical instant → different object)
-                if any(h.parent_path == det.parent_path for h in st.dets):
-                    continue
- 
-                dt_s      = (ts - st.last_ts) / 1000.0
-                pred_lat, pred_lon = st.predict(ts)
-                dist      = haversine_m(pred_lat, pred_lon, det.lat, det.lon)
-                gate      = st.gate_m(dt_s)
- 
-                if dist < gate and dist < best_dist:
-                    best_dist = dist
-                    best_st   = st
- 
-            if best_st is not None:
-                best_st.update(det, ts)
-                det.track_id = best_st.track_id
-            else:
-                new_st = _TrackState(
-                    track_id = _stable_track_id(det),
-                    label    = label,
-                    color    = color,
-                    dets     = [det],
-                    last_lat = det.lat,
-                    last_lon = det.lon,
-                    last_ts  = ts,
-                )
-                det.track_id = new_st.track_id
-                open_tracks.append(new_st)
- 
+
+        def _new_track(det, ts):
+            st = _TrackState(
+                track_id = _stable_track_id(det),
+                label    = label,
+                color    = color,
+                dets     = [det],
+                last_lat = det.lat,
+                last_lon = det.lon,
+                last_ts  = ts,
+            )
+            st.add_appearance(det)
+            det.track_id = st.track_id
+            open_tracks.append(st)
+
+        def _pair(st, det, ts):
+            """(cost, distance) of det joining st, or None when it may not."""
+            # A track already holding a detection from this frame is a different object
+            if any(h.parent_path == det.parent_path for h in st.dets):
+                return None
+            dt_s = (ts - st.last_ts) / 1000.0
+            pred_lat, pred_lon = st.predict(ts)
+            dist = haversine_m(pred_lat, pred_lon, det.lat, det.lon)
+            gate = st.gate_m(dt_s)
+            if dist >= gate:
+                return None
+            look, ok = _appearance_cost(st, det)
+            if not ok:
+                return None
+            return dist / gate + look, dist
+
+        if assign == "greedy":
+            # One detection at a time takes the nearest admissible track.
+            for det in dets:
+                ts = det._ts_ms
+                best_st, best_dist = None, float("inf")
+                for st in open_tracks:
+                    pr = _pair(st, det, ts)
+                    if pr is not None and pr[1] < best_dist:
+                        best_st, best_dist = st, pr[1]
+                if best_st is not None:
+                    best_st.update(det, ts)
+                    det.track_id = best_st.track_id
+                else:
+                    _new_track(det, ts)
+        else:
+            # Each frame's detections are matched to the open tracks together:
+            # the pairing with the least total cost (normalised distance plus
+            # appearance), so the first detection cannot take a track that fits
+            # another one better.
+            from scipy.optimize import linear_sum_assignment
+            frames: dict = defaultdict(list)
+            for det in dets:
+                frames[(det._ts_ms, det.parent_path)].append(det)
+            for (ts, _path), fdets in frames.items():   # dets are already in time order
+                tracks = list(open_tracks)
+                pairs  = {}
+                if tracks:
+                    BIG  = 1e6
+                    cost = np.full((len(fdets), len(tracks)), BIG)
+                    for i, det in enumerate(fdets):
+                        for j, st in enumerate(tracks):
+                            pr = _pair(st, det, ts)
+                            if pr is not None:
+                                cost[i, j] = pr[0]
+                    for i, j in zip(*linear_sum_assignment(cost)):
+                        if cost[i, j] < BIG:
+                            pairs[i] = tracks[j]
+                for i, det in enumerate(fdets):
+                    st = pairs.get(i)
+                    if st is not None:
+                        st.update(det, ts)
+                        det.track_id = st.track_id
+                    else:
+                        _new_track(det, ts)
+
         # Convert _TrackState → public Track dataclass (API unchanged)
         for st in open_tracks:
             # Import the Track class from the same module

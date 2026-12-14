@@ -88,6 +88,18 @@ class Settings(BaseSettings):
     TRACK_MAX_GAP_FRAMES: int  = 4         # tracks extrapolate motion over at most this many
     #                                        sampling intervals; after a longer gap only a
     #                                        detection at the same place (STATIC gate) joins
+    # Tracker association.  "global": each frame's detections are matched to the open
+    # tracks together (minimum total cost, Hungarian); "greedy": one detection at a
+    # time takes its nearest track (the old behaviour).
+    TRACK_ASSIGN:        str   = "global"
+    # Appearance cues: a track's colour histogram and ground size must be compatible
+    # with a detection for it to join, and they add to the matching cost.
+    TRACK_APPEARANCE:    bool  = True
+    TRACK_COLOUR_MAX:    float = 0.6       # colour distance above which a detection never joins
+    #                                        (same dark car ≤ 0.5 in sun/shade; white vs dark > 0.6)
+    TRACK_COLOUR_WEIGHT: float = 1.0       # weight of colour distance in the matching cost
+    TRACK_SIZE_MAX_RATIO: float = 2.5      # ground-area ratio above which sizes never match
+    TRACK_SIZE_WEIGHT:   float = 0.2       # weight of |log area ratio| in the matching cost
     TRACK_VLM_THRESHOLD: float = 0.5       # P(yes) at or above which a track is confirmed
     TRACK_VLM_MIN_DETECTIONS: int = 1      # detections a track needs before it is checked
     TRACK_VLM_HIDE_REJECTED:  bool = True  # drop rejected tracks from the map and panels

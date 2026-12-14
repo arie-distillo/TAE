@@ -1227,6 +1227,7 @@ function startStream(event) {
               clearInterval(window._streamPollId);
               window._streamPollId = null;
               _setNavStreamBtn(false);
+              _markStreamEnded();
               var lbl0 = document.getElementById('stream-live-label');
               if (lbl0 && data.status_text) { lbl0.textContent = data.status_text; lbl0.style.color = 'var(--muted)'; }
               refreshMap({ifChanged: true});
@@ -1247,6 +1248,7 @@ function startStream(event) {
               lbl.textContent = data.status_text;
               lbl.style.color = data.source_ended ? 'var(--muted)' : '#f87171';
             }
+            if (data.source_ended) _markStreamEnded();
             if (data.frame_seq !== window._streamFrameSeq) {   // a new frame was indexed
               window._streamFrameSeq = data.frame_seq;
               var fimg = document.getElementById('stream-frame-img');
@@ -1286,6 +1288,14 @@ function startStream(event) {
       alert('Stream error: ' + d.error);
     }
   });
+}
+
+// The source has ended (analysis may still be finishing): the header and the
+// navbar button stop saying "live" / "Stop".
+function _markStreamEnded() {
+  var hdr = document.getElementById('stream-header-label');
+  if (hdr) { hdr.textContent = '\u23F9 Stream ended'; hdr.style.color = 'var(--muted)'; }
+  if (window._streamRunning) _setNavStreamBtn(false);
 }
 
 function stopStream() {

@@ -1276,7 +1276,7 @@ def stream_panel():
     lon0  = _state["map_center"][1]
 
     header = Div(
-        Span("🔴 Live Stream",
+        Span("🔴 Live Stream", id="stream-header-label",
              style="font-family:var(--font-head);font-size:13px;font-weight:700;"
                    "color:#f87171;letter-spacing:.06em"),
         Span("×", cls="video-panel-close", onclick="closeVideoPanel()"),

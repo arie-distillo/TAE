@@ -175,6 +175,8 @@ def _od_params(definition: str):
 def _prepare_mission(m: Mission | None) -> None:
     """Mission setup (background): classify the definition once, load the detector and
     encode the class names, load the local VLM.  Frames then pay only the image cost."""
+    if not _warmup["started"]:
+        return              # import time / non-serving copy: the startup warm-up covers it
     if not m or not m.definition or "object_detection" not in (m.allowed_intents or []):
         return
 
@@ -190,6 +192,85 @@ def _prepare_mission(m: Mission | None) -> None:
             logger.warning("Mission preparation failed: %s", exc)
 
     threading.Thread(target=_work, name="mission-prepare", daemon=True).start()
+
+
+# ── Model warm-up: once per run, in the serving process only ─────────────────
+# With reload on, this module is imported three times (reloader parent, the
+# worker's __mp_main__ and the worker's "main"); module-level code must not load
+# models.  The app's startup event fires only in the process that serves, so the
+# models load exactly once there, right after startup.  Missions, uploads and
+# queries are refused until they are ready.
+_warmup: dict = {"started": False, "t0": 0.0, "parts": {}, "ready": threading.Event()}
+
+
+def _warmup_parts() -> dict:
+    parts = {}
+    m = _get_active_mission()
+    if getattr(settings, "OD_DETECTOR", "omdet") == "omdet":
+        parts["detector"] = "waiting"
+    if getattr(settings, "INTENT_PROVIDER", "ollama") == "ollama" and m and m.definition:
+        parts["intent"] = "waiting"
+    if _track_vlm.enabled and settings.TRACK_VLM_BACKEND == "local":
+        parts["vlm"] = "waiting"
+    return parts
+
+
+def _warm_up_models() -> None:
+    parts = _warmup["parts"]
+    t0 = time.perf_counter()
+    m = _get_active_mission()
+    classes: list[str] = []
+
+    def _run(name, fn):
+        if name not in parts:
+            return
+        parts[name] = "loading"
+        t = time.perf_counter()
+        try:
+            fn()
+            parts[name] = f"ready ({time.perf_counter() - t:.0f} s)"
+        except Exception as exc:
+            parts[name] = f"failed: {exc}"[:200]
+            logger.error("Model warm-up: %s failed: %s", name, exc, exc_info=True)
+
+    def _intent():
+        p = _od_params(m.definition) if m else None
+        if p is not None:
+            classes.extend(p.object_classes)
+
+    # Ollama loads its model in its own process: start it alongside the detector
+    th = threading.Thread(target=_run, args=("intent", _intent), daemon=True)
+    th.start()
+    _run("detector", lambda: get_detector().load())
+    th.join()
+    if classes and "detector" in parts and not parts["detector"].startswith("failed"):
+        get_detector().prepare(classes)            # encode the mission's class names
+    _run("vlm", lambda: _track_vlm.backend().load())
+    _warmup["ready"].set()
+    logger.info("Models ready in %.0f s: %s", time.perf_counter() - t0,
+                ", ".join(f"{k} {v}" for k, v in parts.items()) or "nothing to load")
+
+
+def _start_model_warmup() -> None:
+    if _warmup["started"]:
+        return
+    _warmup["started"] = True
+    _warmup["t0"]      = time.time()
+    _warmup["parts"]   = _warmup_parts()
+    logger.info("Loading models: %s", ", ".join(_warmup["parts"]) or "none")
+    threading.Thread(target=_warm_up_models, name="model-warmup", daemon=True).start()
+
+
+def _models_not_ready() -> str | None:
+    """None when the models are loaded; otherwise a message for the operator."""
+    if not _warmup["started"]:
+        _start_model_warmup()                     # e.g. a test client without startup events
+    if _warmup["ready"].is_set():
+        return None
+    secs  = time.time() - _warmup["t0"]
+    state = ", ".join(f"{k}: {v}" for k, v in _warmup["parts"].items())
+    return (f"Models are still loading ({state}; {secs:.0f} s so far). "
+            "Try again in a moment.")
 
 _init_services(db, analyst, _main_get_search_lib, spatial)   # ← pass the local one
 
@@ -440,6 +521,7 @@ app, rt = fast_app(
     pico=False,
     bodykw={"style": "margin:0;background:#080910;overflow:hidden"},
 )
+app.router.on_startup.append(_start_model_warmup)    # serving process only (see _warmup)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1232,6 +1314,9 @@ async def stream_start(request: Request):
         lon  = float(body.get("lon") or _state["map_center"][1])
         if not url:
             return JSONResponse({"ok": False, "error": "URL required"})
+        wait_msg = _models_not_ready()
+        if wait_msg:
+            return JSONResponse({"ok": False, "error": wait_msg})
 
         paths = _state.get("mission_paths")
         if not paths:
@@ -2057,6 +2142,9 @@ async def upload(request: Request):
     paths = _state.get("mission_paths")
     if paths is None:
         return _msg("⚠️  No active mission — create one first.", "sys")
+    wait_msg = _models_not_ready()
+    if wait_msg:
+        return _msg(f"⏳ {wait_msg}", "sys")
 
     try:
         form  = await request.form()
@@ -2349,6 +2437,9 @@ async def query(message: str):
         return ""
 
     user_bubble = _msg(message, "user")
+    wait_msg = _models_not_ready()
+    if wait_msg:
+        return user_bubble, _msg(f"⏳ {wait_msg}", "sys")
 
     if not _state["ingested"] and db.row_count() == 0:
         return user_bubble, _msg("⚠️  No imagery indexed yet. Upload images first.", "sys")

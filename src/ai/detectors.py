@@ -53,6 +53,16 @@ def _fix_meta_buffers(model) -> None:
             init()
 
 
+def hf_load(cls, model_id: str, **kw):
+    """from_pretrained from the local Hugging Face cache first (no network calls,
+    works offline); downloads only when the model is not cached yet."""
+    try:
+        return cls.from_pretrained(model_id, local_files_only=True, **kw)
+    except OSError:
+        logger.info("%s not in the local cache: downloading once", model_id)
+        return cls.from_pretrained(model_id, **kw)
+
+
 def box_nms(boxes: np.ndarray, scores: np.ndarray, iou_thr: float) -> list[int]:
     """Greedy class-agnostic NMS; returns kept indices, highest score first."""
     if len(boxes) == 0:
@@ -97,13 +107,21 @@ class OmDetTurboDetector:
         from transformers import AutoProcessor, OmDetTurboForObjectDetection
         t0 = time.perf_counter()
         kw = {"num_queries": int(self.num_queries)} if self.num_queries else {}
-        self._proc  = AutoProcessor.from_pretrained(self.model_id)
-        model = OmDetTurboForObjectDetection.from_pretrained(self.model_id, **kw)
+        self._proc  = hf_load(AutoProcessor, self.model_id)
+        model = hf_load(OmDetTurboForObjectDetection, self.model_id, **kw)
         _fix_meta_buffers(model)
         self._model = model.eval()
         self._torch = torch
         logger.info("OmDet-Turbo loaded (%s, %d queries) in %.1f s",
                     self.model_id, self.num_queries, time.perf_counter() - t0)
+
+    def load(self) -> None:
+        with self._lock:
+            self._ensure_loaded()
+
+    @property
+    def loaded(self) -> bool:
+        return self._model is not None
 
     def prepare(self, classes: list[str]) -> None:
         """Load the model and encode the class names (mission setup)."""

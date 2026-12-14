@@ -94,6 +94,10 @@ class LocalVLM:
         self._model = self._proc = self._torch = None
         self._lock = threading.Lock()
 
+    @property
+    def loaded(self) -> bool:
+        return self._model is not None
+
     def load(self) -> None:
         with self._lock:
             if self._model is not None:
@@ -109,11 +113,12 @@ class LocalVLM:
             if dt == torch.bfloat16 and "AVX512" not in str(torch.backends.cpu.get_cpu_capability()):
                 logger.warning("LOCAL_VLM_DTYPE=bfloat16 on a CPU without AVX-512 is very slow; "
                                "use float32")
-            self._proc  = AutoProcessor.from_pretrained(self.model_id)
+            from ai.detectors import hf_load
+            self._proc  = hf_load(AutoProcessor, self.model_id)
             try:
-                model = _Auto.from_pretrained(self.model_id, dtype=dt)
+                model = hf_load(_Auto, self.model_id, dtype=dt)
             except TypeError:                                  # transformers < 4.56
-                model = _Auto.from_pretrained(self.model_id, torch_dtype=dt)
+                model = hf_load(_Auto, self.model_id, torch_dtype=dt)
             self._model = model.eval()
             ip = getattr(self._proc, "image_processor", None)
             if ip is not None and hasattr(ip, "do_image_splitting"):

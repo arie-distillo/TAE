@@ -260,3 +260,27 @@ def test_keyword_fallback_splits_nouns_and_attributes():
     p = c.classify("Find all red cars").params
     assert p.object_classes == ["car"] and p.attributes == ["red"]
     assert c.cached("Find all red cars") is None                # fallback results are not cached
+
+
+# ── tracker gap ───────────────────────────────────────────────────────────────
+
+def _det_at(name, lat, lon):
+    d = dp.Detection(det_id=name, parent_path=f"/x/{name}.jpg", tile_x=0, tile_y=0, tile_w=100,
+                     tile_h=100, bbox_tile=[10, 10, 30, 30], bbox_frame=[10, 10, 30, 30],
+                     label="car", confidence=0.6)
+    d.lat, d.lon = lat, lon
+    return d
+
+
+def test_tracker_does_not_link_different_cars_across_a_long_gap(monkeypatch):
+    from core.app_state import _state
+    monkeypatch.setitem(_state, "frame_timestamps", {"a.jpg": 0.0, "b.jpg": 69_000.0, "c.jpg": 72_000.0})
+    # 80 m apart after 69 s: within the cold gate (30 m/s) but not the same car
+    far = dp.track_stage([_det_at("a", 42.2128, -71.3383), _det_at("b", 42.2128, -71.33733)])
+    assert len(far) == 2
+    # the same place after 69 s: a parked car seen again
+    same = dp.track_stage([_det_at("a", 42.2128, -71.3383), _det_at("b", 42.21280002, -71.3383)])
+    assert len(same) == 1
+    # 3 s apart: motion is still extrapolated (a car moving 20 m/s)
+    fast = dp.track_stage([_det_at("b", 42.2128, -71.3383), _det_at("c", 42.2128, -71.33757)])
+    assert len(fast) == 1

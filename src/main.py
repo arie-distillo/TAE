@@ -56,6 +56,7 @@ from ai.track_vlm import TrackVLMWorker
 from ai.detectors import get_detector, detector_busy
 from core.ingestion import needs_embeddings
 from core.od_worker import LatestFrameWorker
+from core import trace as _trace
 from ui.styles import _CSS, _JS
 
 
@@ -73,7 +74,8 @@ for _uv in ("uvicorn", "uvicorn.error", "uvicorn.access"):
 for _wf in ("watchfiles", "watchfiles.main"):
     logging.getLogger(_wf).setLevel(logging.WARNING)
 logger = logging.getLogger("TAE-UI")
-logging.getLogger("httpx").setLevel(logging.WARNING)
+for _noisy in ("httpx", "httpx2", "huggingface_hub", "urllib3"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 class _SuppressPollingRoutes(logging.Filter):
     _SUPPRESS = ("/stream/updates", "/motion/frame", "/motion/status")
 
@@ -153,12 +155,28 @@ def _on_track_vlm_result(track_id: str, result: dict) -> None:
         _save_detections(paths.detections)
     _state["_stream_updates_pending"] = True
 
+    label = result.get("label", "object")
+    if result["status"] == "confirmed":
+        attrs = result.get("attributes") or {}
+        a = (" · " + ", ".join(f"{k} {v:.2f}" for k, v in attrs.items())) if attrs else ""
+        text = f"✓ VLM confirmed {label} {track_id} (P={result.get('p_yes', 0):.2f}{a})"
+    elif result["status"] == "rejected":
+        gone = " — removed from the map" if hide else ""
+        text = f"✗ VLM rejected {label} {track_id}: {result.get('reason', '')}{gone}"
+    else:
+        text = f"VLM check of {label} {track_id} failed: {result.get('reason', '')}"
+    ts_str = datetime.now().strftime("%H:%M")
+    _state.setdefault("stream_chat_queue", []).append(
+        f'<div class="msg sys"><span class="msg-time">{ts_str}</span>'
+        f'<div class="msg-bubble">{text}</div></div>'
+    )
+
 
 _state.setdefault("track_vlm", {})
 _track_vlm = TrackVLMWorker(
     analyst   = analyst,
     state     = _state["track_vlm"],
-    is_busy   = detector_busy,
+    is_busy   = lambda: detector_busy() or not _od_worker.idle(),   # a frame is running or waiting
     on_result = _on_track_vlm_result,
 )
 
@@ -179,8 +197,11 @@ def _prepare_mission(m: Mission | None) -> None:
         return              # import time / non-serving copy: the startup warm-up covers it
     if not m or not m.definition or "object_detection" not in (m.allowed_intents or []):
         return
+    if m.definition in _preparing:
+        return
 
     def _work():
+        t0 = time.perf_counter()
         try:
             params = _od_params(m.definition)
             if params is None:
@@ -188,10 +209,32 @@ def _prepare_mission(m: Mission | None) -> None:
             if getattr(settings, "OD_DETECTOR", "omdet") == "omdet":
                 get_detector().prepare(params.object_classes)
             _track_vlm.warm_up()
+            logger.info("Mission '%s' ready in %.1f s: classes %s, attributes %s",
+                        m.name, time.perf_counter() - t0, params.object_classes,
+                        getattr(params, "attributes", []))
         except Exception as exc:
             logger.warning("Mission preparation failed: %s", exc)
+        finally:
+            _preparing.discard(m.definition)
 
+    _preparing.add(m.definition)
     threading.Thread(target=_work, name="mission-prepare", daemon=True).start()
+
+
+_preparing: set[str] = set()     # mission definitions being classified / prepared
+
+
+def _mission_not_ready() -> str | None:
+    """None when the active mission's request has been parsed; otherwise a message.
+    Detection cannot start before the classes are known."""
+    m = _get_active_mission()
+    if not m or not m.definition or "object_detection" not in (m.allowed_intents or []):
+        return None
+    if intent_clf.known(m.definition):
+        return None
+    _prepare_mission(m)                     # no-op when it is already running
+    return ("Reading the mission request with the local language model "
+            "(the first request after a start can take up to a minute). Try again in a moment.")
 
 
 # ── Model warm-up: once per run, in the serving process only ─────────────────
@@ -208,7 +251,7 @@ def _warmup_parts() -> dict:
     m = _get_active_mission()
     if getattr(settings, "OD_DETECTOR", "omdet") == "omdet":
         parts["detector"] = "waiting"
-    if getattr(settings, "INTENT_PROVIDER", "ollama") == "ollama" and m and m.definition:
+    if getattr(settings, "INTENT_PROVIDER", "ollama") == "ollama":
         parts["intent"] = "waiting"
     if _track_vlm.enabled and settings.TRACK_VLM_BACKEND == "local":
         parts["vlm"] = "waiting"
@@ -234,7 +277,8 @@ def _warm_up_models() -> None:
             logger.error("Model warm-up: %s failed: %s", name, exc, exc_info=True)
 
     def _intent():
-        p = _od_params(m.definition) if m else None
+        intent_clf.warm()                         # load the model into Ollama
+        p = _od_params(m.definition) if (m and m.definition) else None
         if p is not None:
             classes.extend(p.object_classes)
 
@@ -345,7 +389,8 @@ def _activate_mission(mission: Mission) -> None:
         "video_files":     [],
         "frame_timestamps": {},
         "last_query":       None,
-        "det_crops":        {},   # id(Detection) → disk path of annotated crop
+        "det_crops":        {},   # (frame, box) → disk path of annotated crop
+        "det_crop_urls":    {},   # (frame, box) → /tile_img URL
         "_stream_map_centered": False,
     })
     _track_vlm.reset()                     # clears _state["track_vlm"] in place
@@ -356,6 +401,7 @@ def _activate_mission(mission: Mission) -> None:
 
     mission_mgr.touch(mission.id)
     mission_mgr.set_last_active(mission.id)
+    _trace.set_mission_root(paths.root)
     logger.info(f"Activated mission '{mission.name}' ({mission.id})")
     _prepare_mission(mission)
 
@@ -1323,7 +1369,7 @@ async def stream_start(request: Request):
         lon  = float(body.get("lon") or _state["map_center"][1])
         if not url:
             return JSONResponse({"ok": False, "error": "URL required"})
-        wait_msg = _models_not_ready()
+        wait_msg = _models_not_ready() or _mission_not_ready()
         if wait_msg:
             return JSONResponse({"ok": False, "error": wait_msg})
 
@@ -1332,12 +1378,18 @@ async def stream_start(request: Request):
             return JSONResponse({"ok": False, "error": "No active mission"})
 
         hls_dir      = paths.uploads.parent / "hls"
-        frames_dir   = paths.uploads / "live_frames"
+        # One folder per stream run: frame names (seg_00000_s00000.jpg …) repeat in
+        # every run, and a reused name was skipped by the index as "already indexed"
+        # while the file on disk was the new run's frame.
+        frames_dir   = paths.uploads / "live_frames" / datetime.now().strftime("run_%Y%m%d_%H%M%S")
         segments_dir = paths.uploads.parent / "live_segments"
 
         # Reset per-session streaming state so accumulated detections from a
         # previous stream don't bleed into the new one.
         _state["stream_confirmed"]       = []
+        _state["det_crops"]              = {}
+        _state["det_crop_urls"]          = {}
+        _state["stream_frame_seq"]       = 0
         _state["_stream_map_ts"]         = 0.0
         _state["detections"]             = {}
         _state["frame_timestamps"]       = {}
@@ -1363,6 +1415,9 @@ async def stream_start(request: Request):
         motion_on = bool(m and "motion_detection" in (m.allowed_intents or []))
         if motion_on:
             stream_mgr.add_segment_consumer("motion")   # keep segments until motion has read them
+        _trace.event("run_start", kind="stream", source=url, frames_dir=str(frames_dir),
+                     detector=settings.OD_DETECTOR, input_mode=settings.OD_INPUT_MODE,
+                     interval_s=settings.VIDEO_SAMPLE_INTERVAL_SEC, vlm=settings.TRACK_VLM_BACKEND)
         stream_mgr.start(url, lat, lon, hls_dir, frames_dir, segments_dir=segments_dir)
 
         # Start motion worker AFTER stream_mgr so _source_telem is populated
@@ -1481,6 +1536,7 @@ def stream_updates():
     return {
         "running":     stream_mgr.running,
         "pending":     bool(pending),
+        "frame_seq":   _state.get("stream_frame_seq", 0),
         "frame_count": stream_mgr.status()["frame_count"],
         "chat_html":   "".join(chat_msgs),
     }
@@ -1776,7 +1832,26 @@ def detections_panel_content():
             s = int(ts_ms / 1000)
             ts_str = f"{s // 60}:{s % 60:02d}"
 
-        dot = "●" if confirmed else "○"
+        vst = det.get("vlm_status", "n/a")
+        if vst == "confirmed":
+            dot, dot_color = "●", color
+            vlm_txt = f"VLM ✓ {det.get('vlm_confidence', 0.0):.2f}"
+        elif vst in ("queued", "pending"):
+            dot, dot_color = "◌", "#9ca3af"
+            vlm_txt = "VLM pending"
+        elif vst == "rejected":
+            dot, dot_color = "✕", "#f87171"
+            vlm_txt = f"VLM ✗ {det.get('vlm_confidence', 0.0):.2f}"
+        elif vst == "error":
+            dot, dot_color = "!", "#fbbf24"
+            vlm_txt = "VLM error"
+        else:
+            dot, dot_color = ("●" if confirmed else "○"), color
+            vlm_txt = ""
+        n_frames = det.get("source_count", 1)
+        meta = " · ".join(x for x in (ts_str or source[:24],
+                                      f"{n_frames} frames" if n_frames and n_frames > 1 else "",
+                                      vlm_txt) if x)
         onclick = (
             f"selectDetection('{det_id}',{lat},{lon},"
             + (str(ts_ms) if ts_ms is not None else "null")
@@ -1784,10 +1859,11 @@ def detections_panel_content():
         )
 
         rows.append(Div(
-            Span(dot, style=f"color:{color};font-size:14px;flex-shrink:0;line-height:1"),
+            Span(dot, style=f"color:{dot_color};font-size:14px;flex-shrink:0;line-height:1",
+                 title=f"VLM: {vst}"),
             Div(
                 Div(label, cls="det-row-label"),
-                Div(ts_str or source[:24], cls="det-row-meta"),
+                Div(meta, cls="det-row-meta"),
                 style="flex:1;min-width:0",
             ),
             id=f"det-row-{det_id}",
@@ -2734,6 +2810,7 @@ def _index_stream_frame(jpeg_path, meta_entry: dict) -> int:
     _state['tile_count']  = _state.get('tile_count',  0) + rows
     _state['ingested']    = True
     _state["stream_current_frame"] = str(jpeg_path)
+    _state["stream_frame_seq"] = _state.get("stream_frame_seq", 0) + 1   # video panel refresh
     return rows
 
 
@@ -2766,8 +2843,9 @@ def _stream_on_frames(paths, lat, lon):
         _index_stream_frame(p, meta)
         newest = p
     if newest is not None:
+        _t_sub = time.time()
         _od_worker.submit(newest.name, lambda _p=newest, _la=lat, _lo=lon:
-                          _stream_detect_frame(_p, _la, _lo))
+                          _stream_detect_frame(_p, _la, _lo, t_submit=_t_sub))
     logger.info('Stream (anchor): %d frame(s) indexed', len(paths))
 
 
@@ -2853,16 +2931,22 @@ def _stream_on_frame_telem(jpeg_path, srt_frame):
         _state["_stream_updates_pending"] = True      # not at the next throttled rebuild
 
     meta_entry = _srt_parser.to_meta_entry(srt_frame, jpeg_path, w, h)
+    t_idx = time.perf_counter()
     rows = _index_stream_frame(jpeg_path, meta_entry)
     _state["mean_alt_m"] = float(meta_entry.get("z") or _state.get("mean_alt_m", 80.0))
-    logger.info("Stream indexed: %s | %d row(s) | ts=%.1fs",
-                jpeg_path.name, rows, srt_frame.timestamp_ms / 1000.0)
+    logger.debug("Stream indexed: %s | %d row(s) | ts=%.1fs",
+                 jpeg_path.name, rows, srt_frame.timestamp_ms / 1000.0)
+    _trace.event("indexed", frame=jpeg_path.name, video_s=round(srt_frame.timestamp_ms / 1000.0, 2),
+                 index_ms=round((time.perf_counter() - t_idx) * 1e3), rows=rows,
+                 lat=srt_frame.lat, lon=srt_frame.lon, alt=meta_entry.get("z"))
 
+    _t_sub = time.time()
     _od_worker.submit(jpeg_path.name, lambda _p=jpeg_path, _la=srt_frame.lat, _lo=srt_frame.lon:
-                      _stream_detect_frame(_p, _la, _lo))
+                      _stream_detect_frame(_p, _la, _lo, t_submit=_t_sub))
 
 
-def _stream_detect_frame(jpeg_path, drone_lat: float, drone_lon: float) -> None:
+def _stream_detect_frame(jpeg_path, drone_lat: float, drone_lon: float,
+                         t_submit: float | None = None) -> None:
     """Detect -> track -> commit for one stream frame (runs on the detector worker).
 
     frame mode: the whole frame in one detector call.
@@ -2912,6 +2996,9 @@ def _stream_detect_frame(jpeg_path, drone_lat: float, drone_lon: float) -> None:
         if not inputs:
             return
 
+    from ai.detection_pipeline import LAST_STATS
+    wait_s = (time.time() - t_submit) if t_submit else 0.0
+    LAST_STATS.update(detect_s=0.0, boxes=0, kept=0)
     all_tracks, new_det_ids = stream_detect_and_commit(
         tiles        = inputs,
         params       = params,
@@ -2920,22 +3007,27 @@ def _stream_detect_frame(jpeg_path, drone_lat: float, drone_lon: float) -> None:
         actual_alt_m = actual_alt_m,
         analyst      = analyst,
     )
+    ts_ms = _state.get("frame_timestamps", {}).get(jpeg_path.name)
+    n_new = sum(1 for t in all_tracks if t.detections[0].parent_path == str(jpeg_path))
+    _trace.frame_summary(jpeg_path.name, (ts_ms / 1000.0) if ts_ms is not None else None,
+                         wait_s, LAST_STATS["detect_s"], LAST_STATS["boxes"], LAST_STATS["kept"],
+                         len(all_tracks), n_new, _od_worker.skipped)
     if not all_tracks:
         return
     _track_vlm.submit_tracks(all_tracks, params)
 
     _recenter_on_detections(new_det_ids)
 
-    multi = [t for t in all_tracks if len(t.detections) > 1]
-    if multi:
+    # tracks that start in this frame (commit_tracks returns every id in the stream)
+    fresh = [t for t in all_tracks if t.detections[0].parent_path == str(jpeg_path)]
+    if fresh:
         ts_str  = datetime.now().strftime("%H:%M")
-        entries = ", ".join(
-            f"{t.label} ({t.speed_ms:.1f} m/s, {len(t.detections)} frames)"
-            for t in sorted(multi, key=lambda t: -len(t.detections))[:3]
-        )
+        from collections import Counter as _Counter
+        counts  = _Counter(t.label for t in fresh)
+        entries = ", ".join(f"{n} {lbl}" for lbl, n in counts.items())
         _state.setdefault("stream_chat_queue", []).append(
             f'<div class="msg sys"><span class="msg-time">{ts_str}</span>'
-            f'<div class="msg-bubble">📡 Streaming detection: {entries}</div></div>'
+            f'<div class="msg-bubble">📡 New: {entries} · {len(all_tracks)} track(s) in total</div></div>'
         )
 
     now = _time.time()
@@ -2947,7 +3039,7 @@ def _stream_detect_frame(jpeg_path, drone_lat: float, drone_lon: float) -> None:
         if p2:
             _save_detections(p2.detections)
         _state["_stream_updates_pending"] = True
-        logger.info("Stream map updated: %d track(s) | %d detection(s) | detector skipped %d frame(s)",
+        logger.debug("Stream map updated: %d track(s) | %d detection(s) | detector skipped %d frame(s)",
                     len(all_tracks), len(_state["detections"]), _od_worker.skipped)
 
 

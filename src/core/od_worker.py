@@ -37,7 +37,9 @@ class LatestFrameWorker:
         with self._cv:
             if self._job is not None:
                 self.skipped += 1
-                logger.info("%s worker busy: frame %s skipped for %s", self.name, self._job[0], key)
+                logger.debug("%s worker busy: frame %s skipped for %s", self.name, self._job[0], key)
+                from core import trace
+                trace.event("od_skipped", frame=self._job[0], by=key)
             self._job = (key, fn)
             self._cv.notify()
             if self._thread is None or not self._thread.is_alive():

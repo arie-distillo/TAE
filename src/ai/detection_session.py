@@ -83,25 +83,35 @@ def collect_img_urls(track) -> list[str]:
     from core.app_state import _state
 
     det_crops = _state.setdefault("det_crops", {})
+    det_urls  = _state.setdefault("det_crop_urls", {})
+    # The record shows track.best, so its crop comes first; then the others in time order.
+    # Keys are the detection itself (frame + box), not id(): the stream rebuilds the
+    # Detection objects on every frame and id() values get reused.
+    ordered = [track.best] + [d for d in track.detections if d is not track.best]
     urls: list[str] = []
-    for det in track.detections:
-        if id(det) in det_crops:
-            continue   # already annotated this detection object in this session
-        try:
-            view, bbox = view_window(det)
-            url, disk_path = _annotate_and_save(
-                view,
-                bbox,
-                track.best.label,
-                gdino_confidence=det.confidence,
-                vlm_confidence=getattr(det, "vlm_confidence", 0.0),
-            )
-            det_crops[id(det)] = disk_path
-        except Exception:
-            url = None
-        if url:
-            urls.append(url)
+    for det in ordered:
+        key = crop_key(det)
+        if key not in det_urls:
+            try:
+                view, bbox = view_window(det)
+                url, disk_path = _annotate_and_save(
+                    view,
+                    bbox,
+                    track.best.label,
+                    gdino_confidence=det.confidence,
+                    vlm_confidence=getattr(det, "vlm_confidence", 0.0),
+                )
+                det_urls[key], det_crops[key] = url, disk_path
+            except Exception:
+                det_urls[key] = None
+        if det_urls.get(key):
+            urls.append(det_urls[key])
     return urls
+
+
+def crop_key(det) -> tuple:
+    """Stable identity of a detection: its frame and its box in that frame."""
+    return (det.parent_path, tuple(int(v) for v in det.bbox_frame))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -160,7 +170,7 @@ def build_detection_record(track, color: str) -> dict:
                 "gdino_confidence": round(d.confidence, 4),
                 "vlm_confidence":   round(getattr(d, "vlm_confidence", 0.0), 4),
                 "vlm_reason":       getattr(d, "vlm_reason", ""),
-                "detection_image":  det_crops.get(id(d), ""),
+                "detection_image":  det_crops.get(crop_key(d), ""),
             }
             for d in track.detections
         ],
@@ -348,7 +358,7 @@ def stream_detect_and_commit(
         return [], []
 
     _state.setdefault("stream_confirmed", []).extend(confirmed)
-    logger.info(
+    logger.debug(
         "stream_detect: +%d detection(s) | session total %d",
         len(confirmed), len(_state["stream_confirmed"]),
     )

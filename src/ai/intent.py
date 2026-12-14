@@ -620,6 +620,21 @@ class IntentClassifier:
             self._cache[key] = result
         return result
 
+    def known(self, user_query: str) -> bool:
+        """True when classify() would answer at once (LLM result or a recent fallback)."""
+        key = " ".join(user_query.split()).lower()
+        with self._lock:
+            return key in self._cache or key in self._fallback
+
+    def warm(self) -> None:
+        """Load the local model into Ollama now (an empty request), so the first
+        mission request does not pay the load (15-55 s on the i5)."""
+        if self.provider != "ollama":
+            return
+        import ollama
+        ollama.Client(host=self.host, timeout=self.timeout_s).generate(
+            model=self.ollama_model, prompt="", keep_alive="30m")
+
     def cached(self, user_query: str) -> ClassifiedQuery | None:
         with self._lock:
             return self._cache.get(" ".join(user_query.split()).lower())

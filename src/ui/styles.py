@@ -1206,6 +1206,13 @@ function startStream(event) {
               }
               return;
             }
+            if (data.frame_seq !== window._streamFrameSeq) {   // a new frame was indexed
+              window._streamFrameSeq = data.frame_seq;
+              var fimg = document.getElementById('stream-frame-img');
+              if (fimg) fimg.src = '/serve_stream_frame?ts=' + Date.now();
+              var ffc = document.getElementById('stream-frame-count');
+              if (ffc) ffc.textContent = data.frame_count + ' frames';
+            }
             if (data.pending) {
               refreshMap({ifChanged: true});
               htmx.ajax('GET', '/detections_panel_content',

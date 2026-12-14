@@ -118,7 +118,9 @@ def run_ingestion(
     if embed:
         lib = search_lib() if callable(search_lib) and not hasattr(search_lib, "encode_image") \
             else search_lib
-    logger.info(
+    # a live stream indexes one frame per call: keep those lines out of the console
+    _log = logger.debug if len(getattr(sim, "frame_names", []) or []) <= 1 else logger.info
+    _log(
         f"=== Stage 1 start | mode={mode} | embed={embed} | "
         f"tile_size={tile_size}px overlap={tile_overlap}px ==="
     )
@@ -209,7 +211,7 @@ def run_ingestion(
 
             db.add_observations_batch(rows)
             tiles_ok += len(rows)
-            logger.info(
+            _log(
                 f"[{frame_idx+1}] {frame_name} | ✓ {len(rows)} row(s) → LanceDB"
             )
 
@@ -219,7 +221,7 @@ def run_ingestion(
             )
             frames_failed += 1
 
-    logger.info(
+    _log(
         f"=== Stage 1 complete | {tiles_ok} tiles | "
         f"{frames_skipped} skipped | {frames_failed} failed ==="
     )

@@ -50,6 +50,13 @@ from core import confidence_stats as _cstats
  
 _STATIC_GATE_M   =   5.0   # base gate for stationary objects (m)
 _MAX_COLD_SPEED  =  30.0   # m/s — max speed assumed before velocity is known
+
+
+def _max_gap_s() -> float:
+    """Longest gap over which a track's motion is extrapolated:
+    TRACK_MAX_GAP_FRAMES sampling intervals."""
+    return float(getattr(settings, "TRACK_MAX_GAP_FRAMES", 4)) * \
+        float(getattr(settings, "VIDEO_SAMPLE_INTERVAL_SEC", 3.0))
                             # (≈108 km/h covers any ground vehicle)
 _VEL_ALPHA       =   0.6   # EMA weight for velocity update (0=inertia, 1=instant)
 _M_PER_DEG_LAT   = 111_320.0
@@ -381,11 +388,11 @@ def run_local_detector_stage(tiles, classes, confidence):
                               for b in boxes]}
         dets = _parse_detector_output(out, tile)
         if dets:
-            logger.info("Detector | %s tile(%d,%d %dx%d) -> %d det(s) in %.0f ms",
+            logger.debug("Detector | %s tile(%d,%d %dx%d) -> %d det(s) in %.0f ms",
                         Path(parent).name, tile.get("tile_x", 0), tile.get("tile_y", 0),
                         tile.get("tile_w", 0), tile.get("tile_h", 0), len(dets), det.last_ms)
         raw.extend(dets)
-    logger.info("Detector stage (%s): %d input(s) -> %d raw detection(s) in %.1f s | classes=%s thr=%.2f",
+    logger.debug("Detector stage (%s): %d input(s) -> %d raw detection(s) in %.1f s | classes=%s thr=%.2f",
                 det.name, len(tiles), len(raw), time.perf_counter() - t0, classes, confidence)
     return raw
 
@@ -501,9 +508,9 @@ def cross_tile_nms(raw, iou_threshold=0.50):
     for fp, dets in by_frame.items():
         after = _nms_frame(dets, iou_threshold)
         if len(dets) != len(after):
-            logger.info("NMS | %s: %d → %d", Path(fp).name, len(dets), len(after))
+            logger.debug("NMS | %s: %d → %d", Path(fp).name, len(dets), len(after))
         kept.extend(after)
-    logger.info("NMS: %d → %d", len(raw), len(kept))
+    logger.debug("NMS: %d → %d", len(raw), len(kept))
     return kept
 
 
@@ -870,6 +877,11 @@ class _TrackState:
             regardless of direction, since velocity is unknown.
         Warm (≥ 2 hits): scale the gate with the estimated speed + 50% margin.
         """
+        # Beyond the gap limit a motion prediction means nothing: a car could be
+        # anywhere within MAX_COLD_SPEED x dt (2 km after 70 s), so any car would
+        # match.  Then only "still at the same place" (a parked object) associates.
+        if abs(dt_s) > _max_gap_s():
+            return _STATIC_GATE_M
         if len(self.dets) < 2:
             return _STATIC_GATE_M + _MAX_COLD_SPEED * abs(dt_s)
         speed = math.hypot(
@@ -1037,14 +1049,14 @@ def track_stage(confirmed: list, color: str = "#4ade80") -> list:
             t._speed_ms = st.speed_ms
             all_tracks.append(t)
  
-    logger.info(
+    logger.debug(
         "Tracking: %d confirmed → %d track(s)",
         len(confirmed), len(all_tracks),
     )
     for t in all_tracks:
         n = len(t.detections)
         spd = getattr(t, "_speed_ms", 0.0)
-        logger.info(
+        logger.debug(
             "  Track %s | %s | %d frame(s) | %.1f m/s",
             t.track_id, t.label, n, spd,
         )
@@ -1150,6 +1162,9 @@ def detection_inputs(rows: list[dict], mode: str | None = None) -> list[dict]:
     return out
 
 
+LAST_STATS: dict = {"detect_s": 0.0, "boxes": 0, "kept": 0}   # last detect_candidates() call (trace)
+
+
 def detector_threshold(params) -> float:
     """Detector score threshold: one value for OmDet, the difficulty table for Grounding DINO."""
     if getattr(settings, "OD_DETECTOR", "omdet") == "omdet":
@@ -1171,8 +1186,10 @@ def detect_candidates(tiles, params, original_query, analyst, *, api_key="", mod
     threshold = detector_threshold(params)
     verify    = getattr(settings, "OD_VERIFY", "track")
 
+    t0 = time.perf_counter()
     raw = run_detector_stage(tiles=tiles, classes=classes, confidence=threshold,
                              api_key=api_key, model_version=model_version, timeout_s=timeout_s)
+    LAST_STATS.update(detect_s=time.perf_counter() - t0, boxes=len(raw), kept=0)
     if not raw:
         return []
     _cstats.record_gdino_detections(raw)
@@ -1185,6 +1202,7 @@ def detect_candidates(tiles, params, original_query, analyst, *, api_key="", mod
         and (d.bbox_tile[3] - d.bbox_tile[1]) >= settings.DETECTION_MIN_BBOX_PX
     ]
     _cstats.record_size_filter(nms_output, candidates)
+    LAST_STATS["kept"] = len(candidates)
     if not candidates:
         return []
 

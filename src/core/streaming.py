@@ -437,7 +437,7 @@ class StreamManager:
             segs = sorted(segments_dir.glob("seg_*.mp4"))
 
             if segs:
-                logger.info(
+                logger.debug(
                     "Segment poll: %d file(s) in dir, %d already processed",
                     len(segs), len(processed),
                 )
@@ -528,7 +528,7 @@ class StreamManager:
         # Log GPS for all frames in the segment to help debug temporal alignment issues.
         for jpeg_path, srt_frame in frame_pairs:
             if srt_frame:
-                logger.info(
+                logger.debug(
                     "GPS_TRACE | %s | abs_ms=%d | lat=%.7f | lon=%.7f | alt=%.1f",
                     jpeg_path.name,
                     srt_frame.timestamp_ms,

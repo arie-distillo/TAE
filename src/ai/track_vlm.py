@@ -147,12 +147,14 @@ class LocalVLM:
         return self._proc(text=prompt, images=[img], return_tensors="pt")
 
     def p_yes(self, crop: np.ndarray, question: str) -> float:
+        from ai.detectors import COMPUTE_LOCK
         self.load()
         torch = self._torch
-        if self.threads:
-            torch.set_num_threads(int(self.threads))
-        with torch.no_grad():
-            logits = self._model(**self._inputs(crop, question)).logits[0, -1].float()
+        with COMPUTE_LOCK:                            # never beside the detector
+            if self.threads:
+                torch.set_num_threads(int(self.threads))
+            with torch.no_grad():
+                logits = self._model(**self._inputs(crop, question)).logits[0, -1].float()
         z_yes = torch.logsumexp(logits[self._yes], dim=0)
         z_no  = torch.logsumexp(logits[self._no], dim=0)
         return float(torch.sigmoid(z_yes - z_no))
@@ -160,10 +162,11 @@ class LocalVLM:
     def describe(self, crop: np.ndarray, prompt: str = DESCRIBE_PROMPT, max_new_tokens: int = 40) -> str:
         self.load()
         torch = self._torch
+        inputs = self._inputs(crop, prompt)
         if self.threads:
             torch.set_num_threads(int(self.threads))
-        inputs = self._inputs(crop, prompt)
-        with torch.no_grad():
+        from ai.detectors import COMPUTE_LOCK
+        with COMPUTE_LOCK, torch.no_grad():
             out = self._model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
         new = out[0, inputs["input_ids"].shape[1]:]
         return self._proc.tokenizer.decode(new, skip_special_tokens=True).strip()
@@ -284,6 +287,7 @@ class TrackVLMWorker:
                     "parent_path": best.parent_path, "bbox_frame": list(best.bbox_frame),
                     "label": best.label, "classes": classes or [best.label],
                     "attributes": attributes, "generation": self.generation,
+                    "t_queued": time.time(),
                 }))
                 n += 1
             self._trim()
@@ -291,7 +295,9 @@ class TrackVLMWorker:
                 self._cv.notify()
                 self._ensure_thread()
         if n:
-            logger.info("Track VLM: %d new track(s) queued, %d waiting", n, self.pending())
+            logger.debug("Track VLM: %d new track(s) queued, %d waiting", n, self.pending())
+            from core import trace
+            trace.event("vlm_queued", tracks=n, waiting=self.pending())
         return n
 
     def describe(self, det_id: str, parent_path: str, bbox_frame: list,
@@ -401,8 +407,13 @@ class TrackVLMWorker:
         result = {"status": status, "p_yes": round(float(p), 3) if np.isfinite(p) else 0.0,
                   "attributes": attrs, "label": d["label"], "reason": reason, "ms": round(ms)}
         self.state[job.key] = result
-        logger.info("Track VLM %s: %s %s P(yes)=%.2f %s(%.1f s)", job.key, d["label"], status,
-                    result["p_yes"], f"attrs={attrs} " if attrs else "", ms / 1e3)
+        wait_s = time.time() - d.get("t_queued", time.time()) - ms / 1e3
+        logger.info("Track VLM %s: %s %s P(yes)=%.2f %s(%.1f s, waited %.1f s)", job.key, d["label"],
+                    status, result["p_yes"], f"attrs={attrs} " if attrs else "", ms / 1e3, wait_s)
+        from core import trace
+        trace.event("vlm_done", track=job.key, label=d["label"], status=status,
+                    p_yes=result["p_yes"], attrs=attrs, run_s=round(ms / 1e3, 2),
+                    wait_s=round(wait_s, 2), reason=reason)
         if self.on_result:
             try:
                 self.on_result(job.key, result)
@@ -417,4 +428,6 @@ class TrackVLMWorker:
         t0 = time.perf_counter()
         text = self.backend().describe(crop)
         job.result = {"text": text, "ms": round((time.perf_counter() - t0) * 1e3)}
+        from core import trace
+        trace.event("vlm_click", det=job.key, run_s=round(job.result["ms"] / 1e3, 2), text=text)
         logger.info("Click VLM %s: %r (%.1f s)", job.key, text, job.result["ms"] / 1e3)

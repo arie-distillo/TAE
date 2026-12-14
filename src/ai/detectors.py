@@ -53,6 +53,13 @@ def _fix_meta_buffers(model) -> None:
             init()
 
 
+# One model computes at a time.  Two torch calls running in parallel threads of one
+# process each start their own OpenMP thread team on the same cores; measured on the
+# i5 and in the cloud, both then run 5-60x slower (a 2 s detector call took 6-15 s,
+# a 7 s VLM check 59-110 s).  Run one after the other, both finish sooner.
+COMPUTE_LOCK = threading.Lock()
+
+
 def hf_load(cls, model_id: str, **kw):
     """from_pretrained from the local Hugging Face cache first (no network calls,
     works offline); downloads only when the model is not cached yet."""
@@ -145,12 +152,13 @@ class OmDetTurboDetector:
             try:
                 self._ensure_loaded()
                 torch = self._torch
-                if self.threads:
-                    torch.set_num_threads(int(self.threads))
-                t0 = time.perf_counter()
-                with torch.no_grad():
-                    inputs = self._proc(image, text=classes, return_tensors="pt")
-                    out = self._model(**inputs)
+                with COMPUTE_LOCK:                    # never beside the VLM (see COMPUTE_LOCK)
+                    if self.threads:
+                        torch.set_num_threads(int(self.threads))
+                    t0 = time.perf_counter()
+                    with torch.no_grad():
+                        inputs = self._proc(image, text=classes, return_tensors="pt")
+                        out = self._model(**inputs)
                 kw = dict(target_sizes=[(h, w)], threshold=float(threshold),
                           nms_threshold=float(settings.OD_BOX_NMS_IOU))
                 try:

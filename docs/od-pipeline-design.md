@@ -130,7 +130,7 @@ Cross-tile NMS and the minimum box side (8 px) are unchanged. Geolocation change
 
 ### 8. Tracking (`track_stage`)
 
-Unchanged: velocity-aware nearest-neighbour association per `canonical_label`, with track IDs derived from each track's first detection, so the IDs stay stable when the stream rebuilds the tracks after each frame.
+Velocity-aware nearest-neighbour association per `canonical_label`, with track IDs derived from each track's first detection, so the IDs stay stable when the stream rebuilds the tracks after each frame. Motion is extrapolated over at most `TRACK_MAX_GAP_FRAMES` (4) sampling intervals; after a longer gap only a detection at the same place (5 m) joins a track. Without this limit the cold-start gate (30 m/s × gap) linked different parked cars seen 69 s apart.
 
 ### 9. Per-track VLM (`ai/track_vlm.py`)
 
@@ -159,7 +159,7 @@ One detector call at a time, one VLM job at a time, and no queue that can grow w
 | Mission preparation | `_prepare_mission` | none | one background thread per mission change |
 | Background tiles (tiles mode only) | `BackgroundDetectionWorker` | unbounded (existing) | unchanged |
 
-The detector and the VLM each hold their own lock and load lazily. A track check cannot be interrupted, so on the i5 one check spans two to three detector calls:
+The detector and the VLM never compute at the same time (`COMPUTE_LOCK` in `ai/detectors.py`): two torch calls in parallel threads of one process each start their own OpenMP thread team, and both then ran 5–60× slower (a 2 s detector call took 6–15 s, a 7 s check 59–110 s). A track check starts when no frame is running or waiting, and cannot be interrupted, so on the i5 a check delays the next frame by up to its own duration and the worker skips to the newest frame:
 
 ```
 time (s)        0     3     6     9     12
@@ -187,8 +187,9 @@ All settings live in `src/config.py` and can be overridden in `.env`. Settings r
 | `OD_VERIFY` | `track` | `track`, `detection` (old per-detection VLM) or `off` |
 | `TRACK_VLM_BACKEND` | `local` | `local` (Qwen3-VL-2B), `remote` (OpenRouter `VLM_MODEL`) or `off` |
 | `LOCAL_VLM_MODEL` | `Qwen/Qwen3-VL-2B-Instruct` | Local VLM checkpoint |
-| `LOCAL_VLM_THREADS` | 4 | Torch threads for the VLM, leaving cores to the detector |
+| `LOCAL_VLM_THREADS` | 8 | Torch threads for the VLM (it never runs beside the detector) |
 | `LOCAL_VLM_DTYPE` | `float32` | `bfloat16` only on CPUs with AVX-512 / AMX |
+| `TRACK_MAX_GAP_FRAMES` | 4 | Sampling intervals over which a track's motion is extrapolated |
 | `TRACK_VLM_THRESHOLD` | 0.5 | P(yes) needed to confirm a track or attribute |
 | `TRACK_VLM_MIN_DETECTIONS` | 1 | Detections a track needs before it is checked |
 | `TRACK_VLM_HIDE_REJECTED` | True | Rejected tracks leave the map and panels |
@@ -247,6 +248,8 @@ The pipeline ran end to end through the app's own routes on the ActiveTrack clip
 
 **Geolocation.** Against drongo's ray projection over a 3840 × 2160 frame at 85 m: homography error under 1 mm at −90°, −60° and −40° pitch; bilinear interpolation error 0, 12 and 58 m.
 
+**Per-frame trace.** Each stream run writes `<mission>/trace.jsonl` (run_start, indexed, od_skipped, od_done with wait and detector times, vlm_queued, vlm_done, vlm_click), and the console shows one line per processed frame (`TAE.Trace`); per-step lines are now DEBUG.
+
 **Found and fixed during the runs.** With Ollama unreachable, the intent fallback chain was retried on every stream frame, adding 2–4 s each; keyword-fallback results are now reused for 5 minutes.
 
 ## Limitations, risks and TODO
@@ -254,7 +257,7 @@ The pipeline ran end to end through the app's own routes on the ActiveTrack clip
 The main open risk is the VLM's cost on the i5: at 6–7 s per check it keeps up with new tracks only at a moderate rate, and it shares cores with the detector.
 
 - **Small objects.** A 4K frame is resized to the detector's input size; objects under about 20 px may be missed. `OD_INPUT_MODE = tiles` is the fallback, at about 1.7 s per tile.
-- **CPU sharing.** Torch's thread count is process-wide, so the last caller's setting applies to both models while they overlap. Track checks wait for an idle detector (at most 15 s), but a running check cannot be interrupted.
+- **CPU sharing.** The detector and the VLM take turns (`COMPUTE_LOCK`). A running track check cannot be interrupted, so it can delay the next frame by up to 7 s on the i5.
 - **Flat-ground assumption.** The homography assumes a plane through the footprint corners; relief and tall objects shift positions, as before.
 - **Speed from geolocation noise.** Parked cars showed 0.4–2.3 m/s, so `is_moving` (threshold 1 m/s) is unreliable for parked objects. This predates the change.
 - **Untested.** Attribute (colour) questions on real footage; the remote VLM backend for track checks; Path A (no telemetry) end to end; the native i5 run of the whole app.

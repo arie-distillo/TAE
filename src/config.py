@@ -82,8 +82,12 @@ class Settings(BaseSettings):
     # ── AI — Per-track / on-click VLM ─────────────────────────────────────────
     TRACK_VLM_BACKEND:  str   = "local"    # local (transformers, Qwen3-VL-2B) | remote (VLM_MODEL via OpenRouter) | off
     LOCAL_VLM_MODEL:    str   = "Qwen/Qwen3-VL-2B-Instruct"
-    LOCAL_VLM_THREADS:  int   = 4          # leaves cores for the detector; ~7 s per crop on the i5 at 8 threads
+    LOCAL_VLM_THREADS:  int   = 8          # ~7 s per crop on the i5 at 8 threads; 4 was 3x slower.
+    #                                        Checks wait for an idle detector, so they rarely overlap
     LOCAL_VLM_DTYPE:    str   = "float32"  # bfloat16 only on CPUs with AVX-512 / AMX
+    TRACK_MAX_GAP_FRAMES: int  = 4         # tracks extrapolate motion over at most this many
+    #                                        sampling intervals; after a longer gap only a
+    #                                        detection at the same place (STATIC gate) joins
     TRACK_VLM_THRESHOLD: float = 0.5       # P(yes) at or above which a track is confirmed
     TRACK_VLM_MIN_DETECTIONS: int = 1      # detections a track needs before it is checked
     TRACK_VLM_HIDE_REJECTED:  bool = True  # drop rejected tracks from the map and panels

@@ -12,7 +12,6 @@ import uuid
 import shutil
 import time
 import threading
-from contextlib import asynccontextmanager
 from pathlib import Path
 from datetime import datetime
 from types import GeneratorType
@@ -509,10 +508,11 @@ def _status_badge() -> FT:
 # ─────────────────────────────────────────────────────────────────────────────
 _MAX_UPLOAD_MB = 500
 
-@asynccontextmanager
 async def _lifespan(_app):
-    """Runs only in the process that serves (see _warmup).  A lifespan handler,
-    not on_startup: Starlette 1.0 removed Router.on_startup."""
+    """Runs only in the process that serves (see _warmup).  A plain async generator:
+    FastHTML 0.15 iterates it itself, older FastHTML hands it to Starlette, which
+    accepts it too (an @asynccontextmanager breaks the former, Router.on_startup is
+    gone from recent Starlette)."""
     _start_model_warmup()
     yield
 

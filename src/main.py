@@ -317,6 +317,19 @@ def _models_not_ready() -> str | None:
     return (f"Models are still loading ({state}; {secs:.0f} s so far). "
             "Try again in a moment.")
 
+def _analysis_not_finished() -> str | None:
+    """After the source ended: None when every frame and VLM check is done,
+    otherwise what is still running.  A new stream waits for it."""
+    if stream_mgr.running:
+        return None
+    od_busy = not _od_worker.idle()
+    vlm     = _track_vlm.pending() if _track_vlm.enabled else 0
+    if not od_busy and not vlm:
+        return None
+    parts = (["the last frame"] if od_busy else []) + \
+            ([f"{vlm} VLM check(s)"] if vlm else [])
+    return "Finishing the previous stream: " + ", ".join(parts) + " left"
+
 _init_services(db, analyst, _main_get_search_lib, spatial)   # ← pass the local one
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1373,7 +1386,7 @@ async def stream_start(request: Request):
         lon  = float(body.get("lon") or _state["map_center"][1])
         if not url:
             return JSONResponse({"ok": False, "error": "URL required"})
-        wait_msg = _models_not_ready() or _mission_not_ready()
+        wait_msg = _models_not_ready() or _mission_not_ready() or _analysis_not_finished()
         if wait_msg:
             return JSONResponse({"ok": False, "error": wait_msg})
 
@@ -1516,6 +1529,9 @@ def readiness():
         return {"ready": False, "text": f"Loading models: {parts} · {secs:.0f} s"}
     if _mission_not_ready():
         return {"ready": False, "text": "Reading the mission request…"}
+    busy = _analysis_not_finished()
+    if busy:
+        return {"ready": False, "text": busy, "label": "Analysing…"}
     return {"ready": True, "text": ""}
 
 

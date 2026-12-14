@@ -1160,7 +1160,7 @@ function _pollReadiness() {
         btn.disabled = !d.ready;
         btn.style.opacity = d.ready ? '' : '0.55';
         btn.title = d.ready ? '' : d.text;
-        btn.lastChild.textContent = d.ready ? ' Start' : ' Preparing…';
+        btn.lastChild.textContent = d.ready ? ' Start' : (' ' + (d.label || 'Preparing…'));
       }
       if (ind) { ind.textContent = d.text || ''; ind.style.display = d.ready ? 'none' : ''; }
       if (d.ready) { clearInterval(window._readyPollId); window._readyPollId = null; }
@@ -1296,6 +1296,9 @@ function _markStreamEnded() {
   var hdr = document.getElementById('stream-header-label');
   if (hdr) { hdr.textContent = '\u23F9 Stream ended'; hdr.style.color = 'var(--muted)'; }
   if (window._streamRunning) _setNavStreamBtn(false);
+  // Detection / VLM checks may still be running: the button shows "Analysing…"
+  // (disabled) until /readiness reports them done, like model loading at startup.
+  _pollReadiness();
 }
 
 function stopStream() {

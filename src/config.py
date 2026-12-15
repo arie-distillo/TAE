@@ -84,6 +84,9 @@ class Settings(BaseSettings):
     OD_CONFIDENCE:   float = 0.25      # one detector threshold (OmDet); replaces the difficulty levels
     OD_BOX_NMS_IOU:  float = 0.5       # class-agnostic NMS: one box per object, keeping its top class
     OD_VIEW_WINDOW_PX: int = 640       # in frame mode, detection crops shown in the UI use this window
+    OD_MAX_BACKLOG_SEC: float = 10.0   # live streams: frames wait in order while clearing them takes at most
+    #                                    this long (waiting frames x measured detector time); beyond it the
+    #                                    oldest is dropped. Segments deliver frames in bursts. 0 = newest only
     # Verification: "track" = VLM once per new track (background, low priority);
     # "detection" = the old per-detection remote VLM batch (Grounding DINO era); "off".
     OD_VERIFY:       str   = "track"

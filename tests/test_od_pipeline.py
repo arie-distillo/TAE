@@ -141,9 +141,9 @@ def test_box_nms_keeps_top_class_per_box():
 
 # ── detector-paced worker ─────────────────────────────────────────────────────
 
-def test_latest_frame_worker_skips_stale_frames():
+def test_latest_frame_worker_one_slot_mode_skips_stale_frames():
     from core.od_worker import LatestFrameWorker
-    w = LatestFrameWorker("t")
+    w = LatestFrameWorker("t", max_backlog_s=0)
     gate, done = threading.Event(), []
 
     def job(k):
@@ -421,3 +421,54 @@ def test_vlm_dtype_resolution(monkeypatch):
     assert tv.resolve_vlm_dtype("auto") == "bfloat16"
     with pytest.raises(ValueError):
         tv.resolve_vlm_dtype("int8")
+
+
+def _gated_jobs(first="f0"):
+    gate, done = threading.Event(), []
+
+    def job(k):
+        def f():
+            if k == first:
+                gate.wait(2)
+            done.append(k)
+        return f
+    return gate, done, job
+
+
+def test_frame_worker_keeps_a_burst_in_order_within_budget():
+    """A segment's burst of frames is processed in full, in order, when the
+    backlog fits the budget (the case that dropped 7 of 25 frames on Railway)."""
+    from core.od_worker import LatestFrameWorker
+    w = LatestFrameWorker("t", max_backlog_s=10.0)
+    w.avg_s = 0.8                                   # measured detector time
+    gate, done, job = _gated_jobs()
+    w.submit("f0", job("f0"))
+    time.sleep(0.05)
+    for k in ("f1", "f2", "f3"):
+        w.submit(k, job(k))
+    gate.set()
+    assert w.wait_idle(3)
+    assert done == ["f0", "f1", "f2", "f3"] and w.skipped == 0
+
+
+def test_frame_worker_drops_oldest_beyond_budget():
+    """3 waiting frames x 2 s > 5 s budget: the oldest waiting frame goes."""
+    from core.od_worker import LatestFrameWorker
+    w = LatestFrameWorker("t", max_backlog_s=5.0)
+    w.avg_s = 2.0
+    gate, done, job = _gated_jobs()
+    w.submit("f0", job("f0"))
+    time.sleep(0.05)
+    for k in ("f1", "f2", "f3"):
+        w.submit(k, job(k))
+    gate.set()
+    assert w.wait_idle(3)
+    assert done == ["f0", "f2", "f3"] and w.skipped == 1
+
+
+def test_frame_worker_learns_its_speed():
+    from core.od_worker import LatestFrameWorker
+    w = LatestFrameWorker("t", max_backlog_s=10.0)
+    w.submit("a", lambda: time.sleep(0.05))
+    assert w.wait_idle(2)
+    assert 0.04 < w.avg_s < 0.5

@@ -134,7 +134,7 @@ def _main_get_search_lib():          # rename locally to be unambiguous
 
 
 # ── Local OD pipeline: detector-paced stream worker + per-track VLM ──────────
-_od_worker = LatestFrameWorker("od")
+_od_worker = LatestFrameWorker("od", max_backlog_s=settings.OD_MAX_BACKLOG_SEC)
 
 
 def _on_track_vlm_result(track_id: str, result: dict) -> None:
@@ -226,6 +226,17 @@ def _prepare_mission(m: Mission | None) -> None:
 
 
 _preparing: set[str] = set()     # mission definitions being classified / prepared
+
+
+def _mission_config_error() -> str | None:
+    """A message when the active mission cannot run as configured, else None.
+    Object detection without a request would run with the detector silently
+    returning on every frame (seen on Railway: two runs with no detection)."""
+    m = _get_active_mission()
+    if m and "object_detection" in (m.allowed_intents or []) and not (m.definition or "").strip():
+        return ("Object detection is on, but the mission has no request: describe what "
+                "to look for (for example \"cars\"), or turn object detection off.")
+    return None
 
 
 def _mission_not_ready() -> str | None:
@@ -1427,7 +1438,8 @@ async def stream_start(request: Request):
         bad = _stream_source_error(url)
         if bad:
             return JSONResponse({"ok": False, "error": bad})
-        wait_msg = _models_not_ready() or _mission_not_ready() or _analysis_not_finished()
+        wait_msg = (_models_not_ready() or _mission_config_error() or _mission_not_ready()
+                    or _analysis_not_finished())
         if wait_msg:
             return JSONResponse({"ok": False, "error": wait_msg})
 
@@ -1568,6 +1580,9 @@ def readiness():
         secs  = time.time() - _warmup["t0"]
         parts = ", ".join(f"{k} {v.split(' (')[0]}" for k, v in _warmup["parts"].items())
         return {"ready": False, "text": f"Loading models: {parts} · {secs:.0f} s"}
+    cfg = _mission_config_error()
+    if cfg:
+        return {"ready": False, "text": cfg, "label": "Start"}
     if _mission_not_ready():
         return {"ready": False, "text": "Reading the mission request…"}
     busy = _analysis_not_finished()

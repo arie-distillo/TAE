@@ -1,19 +1,25 @@
 """
 core/od_worker.py — detector-paced frame worker for live streams.
 
-The stream produces a sampled frame every VIDEO_SAMPLE_INTERVAL_SEC.  Detection
-takes about 2 s per frame on the i5; when it falls behind (motion worker, VLM,
-a slow frame) frames must not queue up, or the map lags further and further
-behind the video.  This worker holds at most one pending job: a new frame
-replaces the one that is waiting, so when the detector is free it always takes
-the newest frame and the frames in between are skipped (they stay indexed for
-later queries).
+The stream produces a sampled frame every VIDEO_SAMPLE_INTERVAL_SEC, but frames
+arrive in bursts: a 5 s segment (longer when the source has sparse keyframes)
+delivers all its sampled frames at once.  The worker keeps a FIFO of waiting
+frames and processes them in order.  It drops frames only when it falls behind:
+when clearing the backlog would take longer than ``max_backlog_s`` (waiting
+frames x the measured detector time), the oldest waiting frame is dropped, so
+the map never lags the video by more than about that budget.  Dropped frames
+stay indexed for later queries.
 
-    worker = LatestFrameWorker("od")
+The budget adapts to the hardware through the measured time: at 0.8 s per frame
+(Railway) a 10 s budget holds about 12 frames; at 2-3 s (i5) about 3-5.
+``max_backlog_s <= 0`` keeps only the newest frame (the earlier one-slot worker).
+
+    worker = LatestFrameWorker("od", max_backlog_s=10.0)
     worker.submit("frame_0012.jpg", lambda: detect(frame_0012))
 """
 from __future__ import annotations
 
+import collections
 import logging
 import threading
 import time
@@ -21,36 +27,58 @@ from typing import Callable
 
 logger = logging.getLogger("TAE.ODWorker")
 
+_FIRST_GUESS_S = 2.0      # cost per frame assumed before the first one has been timed
+_EMA_ALPHA     = 0.3
+
 
 class LatestFrameWorker:
-    def __init__(self, name: str = "od") -> None:
-        self.name     = name
-        self._cv      = threading.Condition()
-        self._job: tuple[str, Callable[[], None]] | None = None
-        self._busy    = False
+    def __init__(self, name: str = "od", max_backlog_s: float = 0.0) -> None:
+        self.name          = name
+        self.max_backlog_s = float(max_backlog_s)
+        self._cv           = threading.Condition()
+        self._jobs: collections.deque[tuple[str, Callable[[], None]]] = collections.deque()
+        self._busy         = False
         self._thread: threading.Thread | None = None
-        self.done     = 0
-        self.skipped  = 0
-        self.last_s   = 0.0
+        self.done          = 0
+        self.skipped       = 0
+        self.last_s        = 0.0
+        self.avg_s         = 0.0          # EMA of the job time; sizes the backlog
+
+    def _per_frame_s(self) -> float:
+        return self.avg_s if self.avg_s > 0 else _FIRST_GUESS_S
+
+    def _over_budget(self) -> bool:
+        n = len(self._jobs)
+        if n <= 1:
+            return False
+        if self.max_backlog_s <= 0:
+            return True                               # one-slot mode
+        return n * self._per_frame_s() > self.max_backlog_s
 
     def submit(self, key: str, fn: Callable[[], None]) -> None:
         with self._cv:
-            if self._job is not None:
+            self._jobs.append((key, fn))
+            while self._over_budget():
+                old_key, _ = self._jobs.popleft()
                 self.skipped += 1
-                logger.debug("%s worker busy: frame %s skipped for %s", self.name, self._job[0], key)
+                logger.debug("%s worker behind: frame %s dropped (backlog %d)",
+                             self.name, old_key, len(self._jobs))
                 from core import trace
-                trace.event("od_skipped", frame=self._job[0], by=key)
-            self._job = (key, fn)
+                trace.event("od_skipped", frame=old_key, by=key)
             self._cv.notify()
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(target=self._run, name=f"{self.name}-worker",
                                                 daemon=True)
                 self._thread.start()
 
-    def clear(self) -> None:
-        """Drop the pending job (stream stopped / new stream)."""
+    def pending(self) -> int:
         with self._cv:
-            self._job = None
+            return len(self._jobs)
+
+    def clear(self) -> None:
+        """Drop the waiting jobs (stream stopped / new stream)."""
+        with self._cv:
+            self._jobs.clear()
 
     def reset_counters(self) -> None:
         with self._cv:
@@ -58,7 +86,7 @@ class LatestFrameWorker:
 
     def idle(self) -> bool:
         with self._cv:
-            return self._job is None and not self._busy
+            return not self._jobs and not self._busy
 
     def wait_idle(self, timeout_s: float = 60.0) -> bool:
         t_end = time.monotonic() + timeout_s
@@ -71,17 +99,19 @@ class LatestFrameWorker:
     def _run(self) -> None:
         while True:
             with self._cv:
-                while self._job is None:
+                while not self._jobs:
                     self._cv.wait()
-                key, fn = self._job
-                self._job, self._busy = None, True
+                key, fn = self._jobs.popleft()
+                self._busy = True
             t0 = time.perf_counter()
             try:
                 fn()
             except Exception as exc:                       # never kill the worker
                 logger.error("%s worker: %s failed: %s", self.name, key, exc, exc_info=True)
             finally:
+                dt = time.perf_counter() - t0
                 with self._cv:
                     self._busy = False
                     self.done += 1
-                    self.last_s = time.perf_counter() - t0
+                    self.last_s = dt
+                    self.avg_s = dt if self.avg_s <= 0 else (1 - _EMA_ALPHA) * self.avg_s + _EMA_ALPHA * dt

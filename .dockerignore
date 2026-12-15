@@ -1,0 +1,22 @@
+# Build context for Railway (Railpack honours this file too) and the fallback Dockerfile.
+.git
+.hf
+.venv
+venv
+.vscode
+.env
+.sesskey
+**/__pycache__
+*.pyc
+data/
+input/
+output/
+backlog/
+tactical_results/
+static/
+docs/
+tests/
+tools/*.mp4
+tools/*.jpg
+tools/od_verifier/data/
+src/data/

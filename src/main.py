@@ -57,6 +57,8 @@ from ai.detectors import get_detector, detector_busy
 from core.ingestion import needs_embeddings
 from core.od_worker import LatestFrameWorker
 from core import trace as _trace
+from core.auth import make_auth_check
+from core.host import host_summary
 from ui.styles import _CSS, _JS
 
 
@@ -573,12 +575,19 @@ async def _lifespan(_app):
     FastHTML 0.15 iterates it itself, older FastHTML hands it to Starlette, which
     accepts it too (an @asynccontextmanager breaks the former, Router.on_startup is
     gone from recent Starlette)."""
+    logger.info("Host: %s", host_summary())
     _start_model_warmup()
     yield
 
 
+_auth_check = make_auth_check(settings.TAE_AUTH_USER, settings.TAE_AUTH_PASSWORD)
+if _auth_check is None:
+    logger.info("Web access: no authentication (TAE_AUTH_USER / TAE_AUTH_PASSWORD not set)")
+
 app, rt = fast_app(
     lifespan=_lifespan,
+    before=Beforeware(_auth_check) if _auth_check else None,
+    secret_key=settings.SESSION_SECRET or None,
     max_upload_size=_MAX_UPLOAD_MB * 1024 * 1024,
     hdrs=(
         Theme.slate.headers(),
@@ -1373,6 +1382,14 @@ def _strip_quotes(text: str) -> str:
     if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
         text = text[1:-1].strip()
     return text
+
+
+@rt("/healthz")
+def healthz():
+    """Platform health check: answers at once, without credentials and without
+    waiting for model warm-up (readiness for missions is _models_not_ready)."""
+    from starlette.responses import PlainTextResponse
+    return PlainTextResponse("ok")
 
 
 @rt("/stream/start", methods=["POST"])

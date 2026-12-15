@@ -234,3 +234,6 @@ out/
 
 # FastHTML session-signing key (generated at startup)
 .sesskey
+
+# Model weights baked in by deploy/prefetch_models.py (Railway / Docker builds)
+.hf/

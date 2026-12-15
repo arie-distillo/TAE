@@ -7,6 +7,15 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 _PROJECT_ROOT    = Path(__file__).parent.parent
 _DEFAULT_DATA_DIR = str(_PROJECT_ROOT / "data")
 
+# Model weights baked in at build time (deploy/prefetch_models.py) live in <root>/.hf.
+# When that folder exists, Hugging Face reads it and never goes to the network.
+# Set before any transformers / huggingface_hub import (config is imported first).
+_BAKED_HF = _PROJECT_ROOT / ".hf"
+if _BAKED_HF.is_dir():
+    os.environ.setdefault("HF_HOME", str(_BAKED_HF))
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Per-mission filesystem paths  (new — multi-mission support)
@@ -118,6 +127,13 @@ class Settings(BaseSettings):
     INTENT_OLLAMA_MODEL: str   = "qwen3.5:2b"
     OLLAMA_HOST:         str   = "http://localhost:11434"
     INTENT_TIMEOUT_S:    float = 90.0      # local model on CPU; keyword fallback after this
+    INTENT_OLLAMA_THREADS: int = 0         # Ollama num_thread per request; 0 = Ollama's choice. Set it
+    #                                        in containers: Ollama may count the host's cores, not the quota
+
+    # ── Web access (deployment) ───────────────────────────────────────────────
+    TAE_AUTH_USER:     str = ""   # HTTP basic auth for every route except /healthz; empty = off (laptop)
+    TAE_AUTH_PASSWORD: str = ""
+    SESSION_SECRET:    str = ""   # FastHTML session signing key; empty = .sesskey file (regenerated per container)
 
     # ── AI — Object detection (shared / Grounding DINO) ─────────────────────
     DETECTION_MIN_BBOX_PX: int = 8   # minimum detection bounding box side length in pixels

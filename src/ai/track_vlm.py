@@ -84,13 +84,10 @@ DESCRIBE_PROMPT = ("This is a crop from a top-down (nadir) drone image. In one s
 # ─────────────────────────────────────────────────────────────────────────────
 
 def cpu_has_fast_bf16() -> bool:
-    """True when the CPU computes bfloat16 natively (AVX512-BF16 or AMX)."""
-    try:
-        with open("/proc/cpuinfo", encoding="utf-8") as f:
-            flags = f.read()
-        return " avx512_bf16" in flags or " amx_bf16" in flags
-    except OSError:                       # Windows / macOS: no cpuinfo; assume not
-        return False
+    """True when the CPU computes bfloat16 natively (AVX512-BF16 or AMX).
+    Windows / macOS: no /proc/cpuinfo, so False."""
+    from core.host import cpu_has_fast_bf16 as _native
+    return _native()
 
 
 def resolve_vlm_dtype(name: str) -> str:

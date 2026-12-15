@@ -274,9 +274,23 @@ class TacticalAnalyst:
         self.api_key  = api_key
         logger.info("Analyst initialized. Provider: %s", self.provider)
 
+        self._client = None
         if self.provider == "openrouter":
             self.model_name = model_name or "qwen/qwen-2.5-vl-72b-instruct"
-            self.client = OpenAI(
+            if not self.api_key:
+                logger.info("OPENROUTER_API_KEY not set: remote VLM calls are unavailable "
+                            "(the local pipeline does not need them)")
+        else:
+            self.model_name = model_name or "moondream"
+
+    @property
+    def client(self):
+        """The OpenRouter client, created on first use.  Not at start-up: the OpenAI
+        client refuses a missing key, and the local pipeline runs without one."""
+        if self._client is None:
+            if not self.api_key:
+                raise RuntimeError("OPENROUTER_API_KEY is not set: remote VLM unavailable")
+            self._client = OpenAI(
                 base_url="https://openrouter.ai/api/v1",
                 api_key=self.api_key,
                 default_headers={
@@ -284,8 +298,7 @@ class TacticalAnalyst:
                     "X-Title": "TAE",
                 },
             )
-        else:
-            self.model_name = model_name or "moondream"
+        return self._client
 
     # ──────────────────────────────────────────────────────────────────────────
     # Public interface

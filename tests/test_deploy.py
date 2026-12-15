@@ -96,30 +96,20 @@ def _json(rel):
     return json.loads((ROOT / rel).read_text(encoding="utf-8"))
 
 
-def test_railway_configs():
-    tae = _json("railway.json")
-    assert tae["build"]["builder"] == "RAILPACK"
-    assert tae["build"]["buildCommand"] == "python deploy/prefetch_models.py"
-    assert tae["deploy"]["startCommand"] == "cd src && python main.py"
-    assert tae["deploy"]["healthcheckPath"] == "/healthz"
-    assert tae["deploy"]["numReplicas"] == 1                 # in-process state: never more
-
-    bench = _json("deploy/bench/railway.json")
-    assert "tools/railway_bench.py" in bench["deploy"]["startCommand"]
-    assert bench["build"]["buildCommand"] == tae["build"]["buildCommand"]
-
-    ollama = _json("deploy/ollama/railway.json")
-    assert ollama["build"]["builder"] == "DOCKERFILE"
-    assert (ROOT / "deploy/ollama/Dockerfile").is_file()
-
+def test_build_config():
+    # Service settings (build/start commands, healthcheck, limits) live in Railway itself,
+    # set through its API: railway.json is deprecated and new services cannot use it.
     rp = _json("railpack.json")
     assert "ffmpeg" in rp["deploy"]["aptPackages"]
     assert "libimage-exiftool-perl" in rp["deploy"]["aptPackages"]   # telemetry fallback
     assert "git" in rp["buildAptPackages"]                           # CLIP is a git requirement
+    assert rp["packages"]["python"] == "3.12"
+    assert (ROOT / "deploy/ollama/Dockerfile").is_file()
+    assert not (ROOT / "railway.json").exists()
 
 
 def test_paths_used_by_configs_exist():
-    for rel in ("deploy/prefetch_models.py", "tools/railway_bench.py", "src/main.py"):
+    for rel in ("deploy/prefetch_models.py", "tools/railway_bench.py", "src/main.py", "deploy/Dockerfile"):
         assert (ROOT / rel).is_file(), rel
 
 

@@ -2,7 +2,7 @@
 """
 deploy/prefetch_models.py — download the local models into <repo>/.hf at build time.
 
-Run by the Railway build (railway.json buildCommand) and by the fallback Dockerfile.
+Run as the Railway build command and by the fallback Dockerfile.
 At runtime config.py sees <repo>/.hf and points Hugging Face at it, offline, so the
 container never downloads weights and starts the same way on every host.
 

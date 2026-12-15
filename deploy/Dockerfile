@@ -1,7 +1,7 @@
-# Fallback build for TAE — use only if the Railpack build (railpack.json + railway.json)
+# Fallback build for TAE — use only if the Railpack build (railpack.json)
 # is too slow or does not carry the weights into the image.  To switch: in the Railway
-# service set RAILWAY_DOCKERFILE_PATH=deploy/Dockerfile (or builder DOCKERFILE in
-# railway.json).  Layer order keeps the ~5.5 GB weights layer cached across code changes.
+# service set RAILWAY_DOCKERFILE_PATH=deploy/Dockerfile.
+# Layer order keeps the ~4.7 GB weights layer cached across code changes.
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1

@@ -17,7 +17,8 @@ od_verifier set to the host and run tools/vlm_dtype_check.py.
 float32 is tried only when the memory limit leaves room for it (~11 GB with the
 detector loaded); otherwise it is reported as skipped, with the reason.
 
-On Railway this runs as the temporary `tae-bench` service (deploy/bench/railway.json).
+On Railway this runs as the temporary `tae-bench` service (start command
+    python tools/railway_bench.py --repeat 10; sleep infinity).
 Locally:
     python tools/railway_bench.py --repeat 3
     python tools/railway_bench.py --image frame.jpg --od-threads 4,8 --dtypes bfloat16,float32

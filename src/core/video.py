@@ -1028,6 +1028,7 @@ class VideoSampler:
         jpeg_quality:       int   = 92,
         on_progress:        Callable[[int, int], None] | None = None,
         base_ms:            int   = 0,
+        first_ms:           int   = 0,
     ) -> list[tuple[Path, "SRTFrame | None"]]:
         """
         Extract frames at computed intervals and pair with telemetry.
@@ -1042,6 +1043,9 @@ class VideoSampler:
         target_overlap_pct  : target ground overlap between consecutive frames
         sensor_w_mm/focal_mm: camera params for footprint calculation
         on_progress         : callback(frames_done, frames_estimated)
+        first_ms            : time of the first sample in this file (ms from its start);
+                              a stream passes the phase left over from the previous
+                              segment so the cadence runs across segment boundaries
 
         Returns
         -------
@@ -1074,6 +1078,7 @@ class VideoSampler:
         else:
             logger.info(f"Fixed sampling interval: {interval_sec:.1f}s")
 
+        self.last_interval_sec = interval_sec
         interval_ms      = int(interval_sec * 1000)
         estimated_frames = max(1, duration_ms // interval_ms)
 
@@ -1081,7 +1086,7 @@ class VideoSampler:
         prev_gray: np.ndarray | None = None
         sample_idx = 0
         fi         = 0
-        next_ms    = 0
+        next_ms    = max(0, int(first_ms))
 
         logger.info(
             f"Sampling '{video_path.name}' | "

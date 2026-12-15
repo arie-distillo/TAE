@@ -342,3 +342,78 @@ def test_record_with_jev_through_tae_stages(tmp_path, monkeypatch):
     base = next(r for r in res["runs"] if r["backend"].startswith("jev/") and r["baseline"])
     assert base["crop"] == "ctx2" and base["latency"]["batched_ms_per_crop"] >= 0
     assert calls["n"] == 6
+
+
+def test_ollama_backend_stubbed(synth, monkeypatch):
+    """A fake ollama client with the documented chat() shape, including logprobs."""
+    import types
+    from odv.verifiers.mock import _redness
+
+    calls = []
+
+    class FakeClient:
+        def __init__(self, host=None, **kw): pass
+
+        def generate(self, **kw): return {}
+
+        def chat(self, model, messages, format=None, options=None, keep_alive=None, think=None,
+                 logprobs=None, top_logprobs=None):
+            calls.append({"model": model, "think": think, "format": format, "text": messages[0]["content"]})
+            img = cv2.imdecode(np.frombuffer(base64.b64decode(messages[0]["images"][0]), np.uint8), cv2.IMREAD_COLOR)
+            p = float(np.clip(0.5 + _redness(img), 0.01, 0.99))
+            ans = "yes" if p > 0.5 else "no"
+            lp = [{"token": '{"', "logprob": 0.0, "top_logprobs": []},
+                  {"token": ans, "logprob": float(np.log(max(p, 1 - p))),
+                   "top_logprobs": [{"token": "yes", "logprob": float(np.log(p))},
+                                    {"token": "no", "logprob": float(np.log(1 - p))}]}]
+            msg = json.dumps({"answer": ans, "object": "car", "colour": "red"})
+            return _Resp(msg, lp)
+
+    class _Resp(dict):
+        def __init__(self, content, lp):
+            super().__init__(message={"content": content}, logprobs=lp)
+            self.logprobs = lp
+
+    fake = types.ModuleType("ollama")
+    fake.Client = FakeClient
+    monkeypatch.setitem(sys.modules, "ollama", fake)
+
+    out = synth / "eval_ollama"
+    res = evaluate.main(["--data", str(synth), "--backends", "ollama:qwen3-vl:4b", "--crops", "ctx2box", "tight20",
+                         "--limit", "40", "--latency-samples", "3", "--out", str(out)])
+    assert calls[0]["model"] == "qwen3-vl:4b" and calls[0]["think"] is False
+    assert calls[0]["format"]["properties"]["answer"]["enum"] == ["yes", "no"]
+    assert any("green box" in c["text"] for c in calls) and any("centre of the image" in c["text"] for c in calls)
+    r = next(r for r in res["runs"] if r["backend"] == "ollama/qwen3-vl:4b" and r["scorer"] == "p_yes" and r["crop"] == "tight20")
+    assert r["auc"] > 0.8
+    rows = [json.loads(l) for l in (out / "answers_ollama_qwen3-vl_4b_ctx2box.jsonl").read_text().splitlines()]
+    assert len(rows) == 40 and rows[0]["has_logprobs"] and rows[0]["colour"] == "red"
+
+
+def test_from_runs_builds_ground_truth_dataset(tmp_path):
+    import from_runs
+    frames = tmp_path / "frames"; frames.mkdir()
+    img = np.full((400, 600, 3), 90, np.uint8)
+    cv2.imwrite(str(frames / "f1.jpg"), img)
+    run = tmp_path / "run"; run.mkdir()
+    dets = [  # match, duplicate class on the same box, partial overlap, clear negative, too small
+        {"frame": "f1.jpg", "tile_size": 600, "class": "car", "score": 0.8, "bbox": [100, 100, 140, 120]},
+        {"frame": "f1.jpg", "tile_size": 600, "class": "truck", "score": 0.5, "bbox": [101, 100, 140, 121]},
+        {"frame": "f1.jpg", "tile_size": 600, "class": "car", "score": 0.3, "bbox": [130, 100, 200, 160]},
+        {"frame": "f1.jpg", "tile_size": 600, "class": "car", "score": 0.2, "bbox": [400, 300, 430, 320]},
+        {"frame": "f1.jpg", "tile_size": 600, "class": "car", "score": 0.2, "bbox": [500, 50, 503, 90]},
+        {"frame": "f1.jpg", "tile_size": 640, "class": "car", "score": 0.9, "bbox": [0, 0, 10, 10]},
+    ]
+    (run / "detections.json").write_text(json.dumps(dets))
+    labels = tmp_path / "labels.json"
+    labels.write_text(json.dumps({"f1.jpg": [{"label": "yellow car", "bbox": [100, 100, 140, 120]}]}))
+    out = tmp_path / "data"
+    from_runs.main(["--frames", str(frames), "--run", str(run), "--labels", str(labels), "--classes", "car",
+                    "--tile-size", "600", "--query-id", "q", "--out", str(out), "--window", "200"])
+    ds = Dataset.load(out)
+    assert [(c.teacher, c.teacher_label, c.det_conf) for c in ds.candidates] == [(True, "yellow car", 0.8),
+                                                                                (False, "", 0.2)]
+    c = ds.candidates[0]
+    assert ds.tile_image(c).shape[:2] == (200, 200)
+    assert c.tile_x + c.bbox[0] == 100 and c.tile_y + c.bbox[1] == 100
+    assert ds.queries["q"]["object_classes"] == ["car"]

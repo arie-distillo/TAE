@@ -54,7 +54,15 @@ class HFYesNoVerifier(Verifier):
             torch.set_num_threads(self.threads)
         self._torch = torch
         self._proc = AutoProcessor.from_pretrained(self.model_id)
-        self._model = _AutoModel.from_pretrained(self.model_id, torch_dtype=torch.float32).eval()
+        # HFVLM_DTYPE=bfloat16 halves memory (a 2B model needs about 8 GB in float32).
+        import os
+        dtype = getattr(torch, os.environ.get("HFVLM_DTYPE", "float32"))
+        if dtype == torch.bfloat16:
+            cap = str(torch.backends.cpu.get_cpu_capability())
+            if "AVX512" not in cap:
+                print(f"  WARNING: bfloat16 on a CPU without AVX-512 ({cap}) is very slow in PyTorch; "
+                      "unset HFVLM_DTYPE to use float32 (needs about 9 GB RAM for a 2B model).", flush=True)
+        self._model = _AutoModel.from_pretrained(self.model_id, dtype=dtype).eval()
         # One sub-image only: the crop is small, tiling it would multiply the encoder cost.
         ip = getattr(self._proc, "image_processor", None)
         if ip is not None and hasattr(ip, "do_image_splitting"):
@@ -92,6 +100,10 @@ class HFYesNoVerifier(Verifier):
         t0 = time.perf_counter()
         for i, (crop, c) in enumerate(zip(crops, cands)):
             s[i] = self._score(crop, queries.get(c.query_id, {}))
+            el = time.perf_counter() - t0
+            if i == 0 or (i + 1) % 10 == 0 or i + 1 == len(crops) or el / (i + 1) > 10:
+                print(f"  [{self.name}] {i + 1}/{len(crops)} crops, {el / (i + 1):.1f} s per crop, "
+                      f"about {el / (i + 1) * (len(crops) - i - 1) / 60:.0f} min left", flush=True)
         out.model_ms = (time.perf_counter() - t0) * 1e3
         out.scores = {"yesno": s}
         return out
@@ -102,4 +114,6 @@ class HFYesNoVerifier(Verifier):
             t0 = time.perf_counter()
             self._score(crop, queries.get(c.query_id, {}))
             times.append((time.perf_counter() - t0) * 1e3)
+            print(f"  [{self.name}] latency sample {len(times)}/{len(crops)}: {times[-1] / 1e3:.1f} s "
+                  f"(crop {crop.shape[1]}x{crop.shape[0]})", flush=True)
         return times

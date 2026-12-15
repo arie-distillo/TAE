@@ -5,7 +5,7 @@ Two processing paths depending on whether the source carries an embedded
 djmd telemetry stream:
 
 Path A — no embedded telemetry (fixed GPS anchor)
-    ffmpeg writes JPEG frames at FRAME_INTERVAL_S to frames_dir/.
+    ffmpeg writes JPEG frames every VIDEO_SAMPLE_INTERVAL_SEC to frames_dir/.
     Background thread batches new frames → on_frames(paths, lat, lon).
 
 Path B — djmd telemetry detected (per-frame real-time)
@@ -38,7 +38,10 @@ from typing import Callable
 logger = logging.getLogger("TAE.Stream")
 
 # ── tunables ──────────────────────────────────────────────────────────────────
-FRAME_INTERVAL_S   = 2.0    # JPEG extraction rate (Path A only)
+def _sample_interval_s() -> float:
+    """The one sampling setting (VIDEO_SAMPLE_INTERVAL_SEC), for both paths."""
+    from config import settings
+    return float(getattr(settings, "VIDEO_SAMPLE_INTERVAL_SEC", 3.0))
 SEGMENT_DURATION_S = 5      # MP4 segment length in seconds
 ANALYSIS_EVERY_N   = 5      # call on_analyse() every N segments (Path A)
 HLS_SEGMENT_S      = 2
@@ -137,6 +140,7 @@ class StreamManager:
             self._frames_dir  = frames_dir
             self._frame_count = 0
             self._timeline_ms = 0
+            self._next_sample_ms = 0     # absolute time of the next sample (Path B)
             self._error       = None
             self._stopping    = False
 
@@ -217,6 +221,11 @@ class StreamManager:
         cmd = ["ffmpeg", "-y", "-loglevel", FFMPEG_LOGLEVEL]
         if url.lower().startswith(("rtsp://", "rtsps://")):
             cmd += ["-rtsp_transport", "tcp"]
+        if self.is_file_source:
+            # Read a file at its native frame rate, as a live source would arrive.
+            # Without this ffmpeg reads it 2-3x faster than real time: the analysis
+            # falls behind the video and the transcode competes with the detector.
+            cmd += ["-re"]
         cmd += [
             "-i", url,
             # HLS output — always present for browser playback
@@ -234,7 +243,7 @@ class StreamManager:
             # Path A: JPEG frames at fixed interval
             cmd += [
                 "-map", "0:v:0",
-                "-vf", f"fps=1/{FRAME_INTERVAL_S}",
+                "-vf", f"fps=1/{_sample_interval_s()}",
                 "-q:v", "3", "-update", "0",
                 str(frame_pat),
             ]
@@ -271,6 +280,7 @@ class StreamManager:
         with self._lock:
             self._proc    = proc
             self._running = True
+            self._ended   = False
 
         threading.Thread(target=self._read_stderr, args=(proc,), daemon=True).start()
 
@@ -306,6 +316,39 @@ class StreamManager:
             self._seg_consumers = set()       # registered again for the next start
 
         logger.info("Stream stopped.")
+
+    def _source_exited(self) -> bool:
+        """ffmpeg has ended: the file was read to its end or the live source dropped."""
+        with self._lock:
+            proc = self._proc
+        return proc is not None and proc.poll() is not None
+
+    def _finish_source(self) -> None:
+        """The source ended and every frame of it was handed on: mark the stream as
+        no longer running (results stay) and tell the app."""
+        with self._lock:
+            if not self._running:
+                return
+            self._running = False
+            self._ended   = True
+            self._proc    = None
+            self._seg_consumers = set()
+            frames = self._frame_count
+        logger.info("Source ended after %d frame(s).", frames)
+        cb = getattr(self, "_on_end", None)
+        if cb:
+            try:
+                cb(frames)
+            except Exception as exc:
+                logger.error("on_end error: %s", exc)
+
+    def set_on_end(self, cb) -> None:
+        self._on_end = cb
+
+    @property
+    def ended(self) -> bool:
+        with self._lock:
+            return bool(getattr(self, "_ended", False))
 
     @property
     def running(self) -> bool:
@@ -403,6 +446,9 @@ class StreamManager:
                         logger.error("on_analyse error: %s", exc)
             if stopping:
                 break
+            if self._source_exited() and not new:
+                self._finish_source()
+                break
             time.sleep(POLL_INTERVAL_S)
         logger.info("Frame processor thread exiting.")
 
@@ -433,19 +479,22 @@ class StreamManager:
             segs = sorted(segments_dir.glob("seg_*.mp4"))
 
             if segs:
-                logger.info(
+                logger.debug(
                     "Segment poll: %d file(s) in dir, %d already processed",
                     len(segs), len(processed),
                 )
 
             # A segment is complete when a newer sibling exists, or when it is
-            # old enough that ffmpeg has certainly finished writing it.
+            # old enough that ffmpeg has certainly finished writing it, or when
+            # ffmpeg has exited (end of the source).
+            source_done = self._source_exited()
             now = time.time()
             complete = [
                 s for s in segs
                 if s.name not in processed
                 and (
                     s is not segs[-1]
+                    or source_done
                     or now - s.stat().st_mtime > SEGMENT_DURATION_S + 2
                 )
             ]
@@ -455,6 +504,9 @@ class StreamManager:
                 processed.add(seg.name)
                 self.segment_done("telemetry", seg)
 
+            if source_done and not complete:
+                self._finish_source()
+                break
             if stopping:
                 break
             time.sleep(POLL_INTERVAL_S)
@@ -505,10 +557,17 @@ class StreamManager:
         # NOT uniform (e.g. 25s then 16s) — accumulate the real per-segment
         # duration rather than assuming SEGMENT_DURATION_S.
         base_ms = self._timeline_ms
+        from config import settings as _s
         try:
             frame_pairs = video_sampler.sample_file(
                 seg_path, srt_frames=self._source_telem, out_dir=frames_dir,
                 base_ms=base_ms,
+                interval_sec       = _sample_interval_s(),
+                adaptive           = bool(getattr(_s, "VIDEO_ADAPTIVE_SAMPLING", False)),
+                target_overlap_pct = float(getattr(_s, "VIDEO_TARGET_OVERLAP_PCT", 60.0)),
+                sensor_w_mm        = float(getattr(_s, "SENSOR_WIDTH_MM", 6.3)),
+                focal_mm           = float(getattr(_s, "FOCAL_LENGTH_MM", 4.5)),
+                first_ms           = max(0, self._next_sample_ms - base_ms),
             )
         except Exception as exc:
             logger.warning("Segment %s VideoSampler error: %s", seg_path.name, exc)
@@ -517,7 +576,7 @@ class StreamManager:
         # Log GPS for all frames in the segment to help debug temporal alignment issues.
         for jpeg_path, srt_frame in frame_pairs:
             if srt_frame:
-                logger.info(
+                logger.debug(
                     "GPS_TRACE | %s | abs_ms=%d | lat=%.7f | lon=%.7f | alt=%.1f",
                     jpeg_path.name,
                     srt_frame.timestamp_ms,
@@ -529,6 +588,10 @@ class StreamManager:
         # Advance the absolute timeline by this segment's TRUE duration so the
         # next segment's frames resolve telemetry at the correct video time.
         self._timeline_ms = base_ms + self._segment_duration_ms(seg_path)
+        # Keep the sampling cadence across segments (it used to restart at 0 in each one)
+        if frame_pairs and frame_pairs[-1][1] is not None:
+            step_ms = int(getattr(video_sampler, "last_interval_sec", _sample_interval_s()) * 1000)
+            self._next_sample_ms = int(frame_pairs[-1][1].timestamp_ms) + step_ms
 
         if not frame_pairs:
             logger.debug("Segment %s: no sampled frames", seg_path.name)

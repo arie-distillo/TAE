@@ -978,6 +978,13 @@ document.addEventListener('DOMContentLoaded', function() {
     .then(function(d){ _setNavStreamBtn(d.running || false); })
     .catch(function(){ window._streamRunning = false; });
 
+  _pollReadiness();
+  // A saved or switched mission may need its request parsed again
+  document.body.addEventListener('htmx:afterRequest', function(e) {
+    var path = (e.detail && e.detail.pathInfo && e.detail.pathInfo.requestPath) || '';
+    if (path.indexOf('/missions') === 0 && (e.detail.requestConfig || {}).verb !== 'get') _pollReadiness();
+  });
+
 }); // DOMContentLoaded
 
 
@@ -1140,11 +1147,35 @@ function _setNavStreamBtn(running) {
   }
 }
 
+// ── Readiness: Start stays "Preparing…" until models are loaded and the ──────
+// mission request is parsed; the reason is shown next to the button.
+function _pollReadiness() {
+  if (window._readyPollId) return;
+  var tick = function() {
+    fetch('/readiness').then(function(r){ return r.json(); }).then(function(d) {
+      var btn = document.getElementById('navbar-stream-btn');
+      var ind = document.getElementById('ready-ind');
+      window._taeReady = !!d.ready;
+      if (btn && !window._streamRunning) {
+        btn.disabled = !d.ready;
+        btn.style.opacity = d.ready ? '' : '0.55';
+        btn.title = d.ready ? '' : d.text;
+        btn.lastChild.textContent = d.ready ? ' Start' : (' ' + (d.label || 'Preparing…'));
+      }
+      if (ind) { ind.textContent = d.text || ''; ind.style.display = d.ready ? 'none' : ''; }
+      if (d.ready) { clearInterval(window._readyPollId); window._readyPollId = null; }
+    }).catch(function(){});
+  };
+  tick();
+  window._readyPollId = setInterval(tick, 1500);
+}
+
 // ── Navbar Start/Stop click ───────────────────────────────────────────────────
 // Reads stream URL from localStorage (set when user typed in drawer).
 // Falls back to opening Mission settings if no URL is stored.
 function navStreamToggle() {
   if (window._streamRunning) { stopStream(); return; }
+  if (window._taeReady === false) { _pollReadiness(); return; }
   startStream(null);
 }
 
@@ -1196,7 +1227,13 @@ function startStream(event) {
               clearInterval(window._streamPollId);
               window._streamPollId = null;
               _setNavStreamBtn(false);
+              _markStreamEnded();
+              var lbl0 = document.getElementById('stream-live-label');
+              if (lbl0 && data.status_text) { lbl0.textContent = data.status_text; lbl0.style.color = 'var(--muted)'; }
+              refreshMap({ifChanged: true});
+              htmx.ajax('GET', '/detections_panel_content', {target: '#det-panel-list', swap: 'innerHTML'});
               var msgs = document.getElementById('tae-msgs');
+              if (msgs && data.chat_html) msgs.insertAdjacentHTML('beforeend', data.chat_html);
               if (msgs && data.frame_count > 0) {
                 var ts = new Date().toTimeString().slice(0,5);
                 msgs.insertAdjacentHTML('beforeend',
@@ -1205,6 +1242,19 @@ function startStream(event) {
                 if (typeof scrollChat === 'function') scrollChat();
               }
               return;
+            }
+            var lbl = document.getElementById('stream-live-label');
+            if (lbl && data.status_text) {
+              lbl.textContent = data.status_text;
+              lbl.style.color = data.source_ended ? 'var(--muted)' : '#f87171';
+            }
+            if (data.source_ended) _markStreamEnded();
+            if (data.frame_seq !== window._streamFrameSeq) {   // a new frame was indexed
+              window._streamFrameSeq = data.frame_seq;
+              var fimg = document.getElementById('stream-frame-img');
+              if (fimg) fimg.src = '/serve_stream_frame?ts=' + Date.now();
+              var ffc = document.getElementById('stream-frame-count');
+              if (ffc) ffc.textContent = data.frame_count + ' frames';
             }
             if (data.pending) {
               refreshMap({ifChanged: true});
@@ -1232,10 +1282,23 @@ function startStream(event) {
           })
           .catch(function(){});
       }, 2000);
+    } else if (/loading|Reading the mission/.test(d.error || '')) {
+      _pollReadiness();          // not ready after all: show why on the button, no alert
     } else {
       alert('Stream error: ' + d.error);
     }
   });
+}
+
+// The source has ended (analysis may still be finishing): the header and the
+// navbar button stop saying "live" / "Stop".
+function _markStreamEnded() {
+  var hdr = document.getElementById('stream-header-label');
+  if (hdr) { hdr.textContent = '\u23F9 Stream ended'; hdr.style.color = 'var(--muted)'; }
+  if (window._streamRunning) _setNavStreamBtn(false);
+  // Detection / VLM checks may still be running: the button shows "Analysing…"
+  // (disabled) until /readiness reports them done, like model loading at startup.
+  _pollReadiness();
 }
 
 function stopStream() {

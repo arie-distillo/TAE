@@ -65,13 +65,13 @@ class ShapePriors(BaseModel):
     Building        5000      200000   0.80–0.97   0.4–4.0
     Tree canopy     2000      40000    0.60–0.88   0.7–1.3
     """
-    min_area_px:   int   = Field(description="Minimum expected footprint in px² at 100 m AGL")
-    max_area_px:   int   = Field(description="Maximum expected footprint in px² at 100 m AGL")
-    min_fill:      float = Field(description="Min mask-area / bbox-area ratio (compactness)")
-    max_fill:      float = Field(description="Max mask-area / bbox-area ratio")
-    min_aspect:    float = Field(description="Min height/width ratio")
-    max_aspect:    float = Field(description="Max height/width ratio")
-    expected_count: str  = Field(description="'one' | 'few' | 'many' | 'unknown'")
+    min_area_px:   int   = Field(200,   description="Minimum expected footprint in px² at 100 m AGL")
+    max_area_px:   int   = Field(50000, description="Maximum expected footprint in px² at 100 m AGL")
+    min_fill:      float = Field(0.25,  description="Min mask-area / bbox-area ratio (compactness)")
+    max_fill:      float = Field(0.97,  description="Max mask-area / bbox-area ratio")
+    min_aspect:    float = Field(0.2,   description="Min height/width ratio")
+    max_aspect:    float = Field(6.0,   description="Max height/width ratio")
+    expected_count: str  = Field("unknown", description="'one' | 'few' | 'many' | 'unknown'")
 
 
 def scale_shape_priors(priors: ShapePriors, actual_alt_m: float) -> ShapePriors:
@@ -133,6 +133,7 @@ class ObjectDetectionParams(BaseModel):
 
     # ── CLIP (semantic search, used for map queries and large-scale pre-filtering) ──
     clip_query: str = Field(
+        default="",
         description=(
             "Semantic search string for CLIP tile retrieval. "
             "May be broader or more descriptive than object_classes. "
@@ -142,12 +143,14 @@ class ObjectDetectionParams(BaseModel):
 
     # ── VLM ───────────────────────────────────────────────────────────────────
     vlm_verification_criteria: str = Field(
+        default="",
         description=(
             "What the VLM should confirm to accept a detection. "
             "Example: 'confirm this is a living animal, not a shadow, rock, or vegetation pattern'."
         )
     )
     vlm_reporting_fields: list[str] = Field(
+        default_factory=lambda: ["description"],
         description=(
             "Structured fields the VLM should populate for each confirmed detection. "
             "Examples: ['species', 'count', 'behaviour', 'health'], "
@@ -156,13 +159,14 @@ class ObjectDetectionParams(BaseModel):
     )
 
     # ── SAM / shape filtering ─────────────────────────────────────────────────
-    shape_priors: ShapePriors
+    shape_priors: ShapePriors = Field(default_factory=ShapePriors)
 
     # ── Confidence calibration ────────────────────────────────────────────────
     # "easy"   → YOLO confidence 0.15  (large, distinctive objects)
     # "medium" → YOLO confidence 0.07  (medium objects, some camouflage)
     # "hard"   → YOLO confidence 0.03  (small / highly camouflaged)
     expected_difficulty: Literal["easy", "medium", "hard"] = Field(
+        default="medium",
         description=(
             "Detection difficulty given object size, camouflage, and nadir view. "
             "Drives YOLO confidence threshold and tile coverage strategy."
@@ -186,6 +190,9 @@ class ObjectDetectionParams(BaseModel):
         default=None,
         description="Size qualifier if specified, e.g. 'large', 'small'. Modifies area thresholds.",
     )
+    # Slim intent: qualifiers ("red", "large", "parked") decided per track by the VLM,
+    # never put in the detector prompt (an attribute in the prompt does not filter).
+    attributes: list[str] = Field(default_factory=list)
 
     @property
     def object_confidence(self) -> float:
@@ -215,9 +222,11 @@ class AnomalyDetectionParams(BaseModel):
         )
     )
     clip_query: str = Field(
+        default="",
         description="CLIP semantic search string for scene baseline retrieval."
     )
     vlm_verification_criteria: str = Field(
+        default="",
         description="What the VLM should confirm to accept an anomaly."
     )
     vlm_reporting_fields: list[str] = Field(
@@ -279,6 +288,100 @@ class _FlatIntent(BaseModel):
     # anomaly_detection fields
     scene_context: str = ""
     anomaly_hint:  str = ""
+
+
+# ---------------------------------------------------------------------------
+# Slim schema (default): six fields, small enough for a 2B local model
+# ---------------------------------------------------------------------------
+
+class SlimIntent(BaseModel):
+    """What the OmDet pipeline needs from a mission request (tools/intent_eval:
+    Qwen3.5-2B 29/30 correct with this schema; the 22-field _FlatIntent is 5-7x
+    slower on a local model and less reliable)."""
+    intent:          Literal["object_detection", "anomaly_detection"]
+    object_classes:  list[str] = Field(default_factory=list)
+    canonical_label: str       = ""
+    attributes:      list[str] = Field(default_factory=list)
+    scene_context:   str       = ""
+    anomaly_hint:    str       = ""
+
+
+SLIM_PROMPT = """\
+You turn a drone operator's mission request into JSON for an aerial object detector.
+The request may be in any language; always answer in English.
+
+intent:
+  "object_detection"  - the operator names things to find, locate or count.
+  "anomaly_detection" - the operator describes a normal scene and asks for anything
+                        unusual, out of place or that doesn't belong.
+
+For object_detection:
+  object_classes  - 1 to 6 short, concrete, singular nouns the detector can see from above.
+                    Expand group words: "animals" -> cow, horse, sheep, goat, dog;
+                    "vehicles" -> car, truck, van, bus, motorcycle; "people" -> person.
+                    Do not put colours or sizes here.
+  canonical_label - one singular noun covering all classes, e.g. vehicle, animal, person.
+  attributes      - qualifiers the operator gave: colour, size, state
+                    (e.g. "red", "large", "camouflaged", "parked"). Empty if none.
+
+For anomaly_detection:
+  scene_context   - what the normal scene is (e.g. "olive grove").
+  anomaly_hint    - what counts as unusual, if the operator said; else "anything out of place".
+  Leave object_classes empty.
+
+Examples:
+"Where is the red truck?" -> {"intent":"object_detection","object_classes":["truck"],"canonical_label":"truck","attributes":["red"],"scene_context":"","anomaly_hint":""}
+"Find all animals" -> {"intent":"object_detection","object_classes":["cow","horse","sheep","goat","dog"],"canonical_label":"animal","attributes":[],"scene_context":"","anomaly_hint":""}
+"What doesn't belong in this forest?" -> {"intent":"anomaly_detection","object_classes":[],"canonical_label":"","attributes":[],"scene_context":"forest","anomaly_hint":"anything out of place"}
+"""
+
+
+def _clean_classes(classes: list[str]) -> list[str]:
+    """Detector-ready class names: lower case, spaces not underscores, no duplicates."""
+    out: list[str] = []
+    for c in classes or []:
+        c = " ".join(str(c).replace("_", " ").split()).strip().lower()
+        if c and c not in out:
+            out.append(c)
+    return out[:8]
+
+
+_COLOURS = {"red", "white", "black", "blue", "green", "yellow", "orange", "grey", "gray",
+            "brown", "silver", "purple", "pink", "beige", "tan"}
+_SIZES   = {"large", "small", "big", "tiny", "huge"}
+
+
+def slim_to_classified(slim: SlimIntent, user_query: str) -> ClassifiedQuery:
+    """SlimIntent -> the parameter objects the rest of TAE reads (unused legacy
+    fields get defaults; VLM criteria are derived from classes and attributes)."""
+    if slim.intent == "object_detection":
+        classes = _clean_classes(slim.object_classes) or _clean_classes([slim.canonical_label]) \
+            or [user_query.strip().lower()[:40]]
+        attrs   = [a.strip().lower() for a in slim.attributes if a and a.strip()]
+        canon   = (slim.canonical_label or classes[0]).strip().lower()
+        target  = " ".join(attrs + [", ".join(classes)])
+        params = ObjectDetectionParams(
+            object_classes            = classes,
+            canonical_label           = canon,
+            attributes                = attrs,
+            clip_query                = target,
+            vlm_verification_criteria = f"Confirm the object is a {target}, not a shadow, rock or vegetation.",
+            vlm_reporting_fields      = ["description", "colour"],
+            colour_hint               = next((a for a in attrs if a in _COLOURS), None),
+            size_qualifier            = next((a for a in attrs if a in _SIZES), None),
+        )
+        reasoning = f"slim intent: classes={classes} attributes={attrs}"
+    else:
+        scene = slim.scene_context or "unknown scene"
+        hint  = slim.anomaly_hint or "anything out of place"
+        params = AnomalyDetectionParams(
+            scene_context             = scene,
+            anomaly_hint              = hint,
+            clip_query                = scene,
+            vlm_verification_criteria = f"Confirm this is out of place in a {scene}: {hint}.",
+        )
+        reasoning = f"slim intent: anomaly in {scene!r} ({hint})"
+    return ClassifiedQuery(params=params, confidence=0.9, reasoning=reasoning)
 
 
 # ---------------------------------------------------------------------------
@@ -403,10 +506,20 @@ def _classify_keywords(user_query: str) -> ClassifiedQuery:
             reasoning  = "Anomaly keywords detected in query.",
         )
 
-    # Default: object_detection
+    # Default: object_detection.  Strip request words and split qualifiers off, so
+    # "find all red cars" gives class "car" + attribute "red", not the whole sentence.
+    _STOP = {"find", "all", "the", "locate", "show", "me", "where", "is", "are", "count",
+             "any", "every", "detect", "search", "for", "of", "in", "on", "near", "a", "an",
+             "please", "how", "many", "there", "look", "identify", "and", "or", "with", "at"}
+    words  = [w.strip(".,;:!?\"'") for w in q.split()]
+    attrs  = [w for w in words if w in _COLOURS | _SIZES]
+    nouns  = [w for w in words if w and w not in _STOP and w not in _COLOURS | _SIZES]
+    nouns  = [w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w for w in nouns]
+    phrase = " ".join(nouns) or user_query
     params = ObjectDetectionParams(
-        object_classes              = [user_query],
-        canonical_label           = user_query,   # keyword fallback: query IS the canonical label
+        object_classes              = [phrase],
+        attributes                  = attrs,
+        canonical_label           = phrase,   # keyword fallback: the phrase IS the canonical label
         clip_query                = user_query,
         vlm_verification_criteria = f"Confirm the target matches: {user_query}",
         vlm_reporting_fields      = ["description", "count", "location_in_frame"],
@@ -434,17 +547,39 @@ def _classify_keywords(user_query: str) -> ClassifiedQuery:
 
 class IntentClassifier:
     """
-    Wraps a pydantic-ai Agent that returns _FlatIntent.
-    Falls back to keyword matching on any LLM error.
+    Mission request -> ClassifiedQuery.  Never raises.
+
+    provider "ollama"      local text LLM (INTENT_OLLAMA_MODEL), slim schema, JSON
+                           constrained by the schema; thinking off for hybrid models
+    provider "openrouter"  pydantic-ai agent on INTENT_MODEL, slim or full schema
+
+    Fallback chain: the provider, then OpenRouter (if a key is set and the provider
+    was Ollama), then keywords.  Results are cached per request text, so a mission
+    definition is classified once (at mission setup) and reused by every frame.
     """
 
-    def __init__(self, api_key: str | None, model_name: str | None = None) -> None:
+    _CACHE_MAX = 64
+    _FALLBACK_TTL_S = 300.0      # a keyword-fallback result is reused this long before the LLM is retried
+
+    def __init__(self, api_key: str | None, model_name: str | None = None,
+                 provider: str | None = None, schema: str | None = None,
+                 ollama_model: str | None = None, host: str | None = None,
+                 timeout_s: float | None = None) -> None:
+        self.provider     = (provider or getattr(settings, "INTENT_PROVIDER", "ollama")).lower()
+        self.schema       = (schema or getattr(settings, "INTENT_SCHEMA", "slim")).lower()
+        self.ollama_model = ollama_model or getattr(settings, "INTENT_OLLAMA_MODEL", "qwen3.5:2b")
+        self.host         = host or getattr(settings, "OLLAMA_HOST", "http://localhost:11434")
+        self.timeout_s    = float(timeout_s or getattr(settings, "INTENT_TIMEOUT_S", 90.0))
         self._agent: Agent | None = None
+        self._cache: dict[str, ClassifiedQuery] = {}
+        self._fallback: dict[str, tuple[float, ClassifiedQuery]] = {}
+        self._lock = __import__("threading").Lock()
+        self._think_ok = True
 
         if not api_key:
-            logger.warning("IntentClassifier: no API key — keyword fallback only.")
+            if self.provider != "ollama":
+                logger.warning("IntentClassifier: no API key — keyword fallback only.")
             return
-
         try:
             _model = OpenAIChatModel(
                 model_name or "anthropic/claude-haiku-4-5",
@@ -453,40 +588,113 @@ class IntentClassifier:
                     api_key=api_key,
                 ),
             )
-            self._agent = Agent(_model, output_type=_FlatIntent, system_prompt=_SYSTEM_PROMPT)
-            logger.info(f"IntentClassifier ready | model={model_name or 'default'}")
+            if self.schema == "full":
+                self._agent = Agent(_model, output_type=_FlatIntent, system_prompt=_SYSTEM_PROMPT)
+            else:
+                self._agent = Agent(_model, output_type=SlimIntent, system_prompt=SLIM_PROMPT)
+            logger.info(f"IntentClassifier OpenRouter agent ready | model={model_name or 'default'} "
+                        f"| schema={self.schema}")
         except Exception as exc:
-            logger.warning(f"IntentClassifier init failed ({exc}); keyword fallback only.")
+            logger.warning(f"IntentClassifier OpenRouter init failed ({exc}).")
 
+    # ── public ────────────────────────────────────────────────────────────────
     def classify(self, user_query: str) -> ClassifiedQuery:
-        """
-        Returns a ClassifiedQuery. Never raises.
-        Falls back to keyword matching on any LLM error.
-        """
-        if self._agent is None:
-            return self._keyword_fallback(user_query)
-
-        try:
-            import asyncio
-            from concurrent.futures import ThreadPoolExecutor
-
-            async def _run():
-                r = await self._agent.run(user_query)
-                return r.output
-
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                flat: _FlatIntent = pool.submit(asyncio.run, _run()).result(timeout=30)
-
-            result = self._reconstruct(flat)
-            logger.info(
-                f"Intent (LLM): {result.params.intent} "
-                f"conf={result.confidence:.2f} | {result.reasoning}"
-            )
+        import time as _time
+        key = " ".join(user_query.split()).lower()
+        with self._lock:
+            hit = self._cache.get(key)
+            fb  = self._fallback.get(key)
+        if hit is not None:
+            return hit
+        if fb is not None and _time.monotonic() < fb[0]:
+            return fb[1]                          # LLM recently unavailable: no retry per frame
+        result = self._classify_uncached(user_query)
+        if result.confidence <= 0.55:            # keyword fallback: retry the LLM after a while
+            with self._lock:
+                self._fallback[key] = (_time.monotonic() + self._FALLBACK_TTL_S, result)
             return result
+        with self._lock:
+            self._fallback.pop(key, None)
+            if len(self._cache) >= self._CACHE_MAX:
+                self._cache.pop(next(iter(self._cache)))
+            self._cache[key] = result
+        return result
 
-        except Exception as exc:
-            logger.warning(f"Intent agent failed ({exc}); keyword fallback.")
-            return self._keyword_fallback(user_query)
+    def known(self, user_query: str) -> bool:
+        """True when classify() would answer at once (LLM result or a recent fallback)."""
+        key = " ".join(user_query.split()).lower()
+        with self._lock:
+            return key in self._cache or key in self._fallback
+
+    def warm(self) -> None:
+        """Load the local model into Ollama now (an empty request), so the first
+        mission request does not pay the load (15-55 s on the i5)."""
+        if self.provider != "ollama":
+            return
+        import ollama
+        ollama.Client(host=self.host, timeout=self.timeout_s).generate(
+            model=self.ollama_model, prompt="", keep_alive=getattr(settings, "INTENT_KEEP_ALIVE", "10m"))
+
+    def cached(self, user_query: str) -> ClassifiedQuery | None:
+        with self._lock:
+            return self._cache.get(" ".join(user_query.split()).lower())
+
+    # ── providers ─────────────────────────────────────────────────────────────
+    def _classify_uncached(self, user_query: str) -> ClassifiedQuery:
+        import time as _time
+        t0 = _time.perf_counter()
+        if self.provider == "ollama":
+            try:
+                result = self._classify_ollama(user_query)
+                logger.info(f"Intent (ollama {self.ollama_model}, {_time.perf_counter() - t0:.1f} s): "
+                            f"{result.params.intent} | {result.reasoning}")
+                return result
+            except Exception as exc:
+                logger.warning(f"Intent via Ollama failed ({exc}); "
+                               + ("trying OpenRouter." if self._agent else "keyword fallback."))
+        if self._agent is not None:
+            try:
+                result = self._classify_agent(user_query)
+                logger.info(f"Intent (LLM): {result.params.intent} "
+                            f"conf={result.confidence:.2f} | {result.reasoning}")
+                return result
+            except Exception as exc:
+                logger.warning(f"Intent agent failed ({exc}); keyword fallback.")
+        return self._keyword_fallback(user_query)
+
+    def _classify_ollama(self, user_query: str) -> ClassifiedQuery:
+        import ollama
+        client = ollama.Client(host=self.host, timeout=self.timeout_s)
+        kw = {"think": False} if self._think_ok else {}
+        args = dict(
+            model=self.ollama_model, format=SlimIntent.model_json_schema(),
+            keep_alive=getattr(settings, "INTENT_KEEP_ALIVE", "10m"),
+            messages=[{"role": "system", "content": SLIM_PROMPT},
+                      {"role": "user", "content": user_query}],
+            options={"temperature": 0, "num_predict": 256},
+        )
+        try:
+            r = client.chat(**args, **kw)
+        except TypeError:                 # ollama-python without the think argument
+            self._think_ok = False
+            r = client.chat(**args)
+        content = r["message"]["content"]
+        slim = SlimIntent.model_validate_json(content)
+        return slim_to_classified(slim, user_query)
+
+    def _classify_agent(self, user_query: str) -> ClassifiedQuery:
+        import asyncio
+        from concurrent.futures import ThreadPoolExecutor
+
+        async def _run():
+            r = await self._agent.run(user_query)
+            return r.output
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            out = pool.submit(asyncio.run, _run()).result(timeout=self.timeout_s)
+        if isinstance(out, SlimIntent):
+            return slim_to_classified(out, user_query)
+        return self._reconstruct(out)
 
     def _reconstruct(self, flat: _FlatIntent) -> ClassifiedQuery:
         """Reconstruct a ClassifiedQuery from the flat LLM output."""

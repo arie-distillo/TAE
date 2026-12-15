@@ -58,6 +58,7 @@ Backends:
 | `hfvlm:HuggingFaceTB/SmolVLM-256M-Instruct` | Small generative VLM read as first-token Yes/No logits. |
 | `vega`, `vega:4b` | **Local.** vegaml decision model (frozen Qwen3.5 0.8B / 4B + small head) on CPU; score = P(true), plus a variant that neutralises abstained answers. `pip install 'vegaml[vision]'`. |
 | `jev`, `jev:jev-1.14.0` | **Remote.** TypeSafe Jev typed decision (`noul`), one HTTP call per crop, needs `TYPESAFE_API_KEY`. Not a local option: a cheaper, typed alternative to Qwen. |
+| `ollama:<model>` | **Local.** Any Ollama model that takes images (`qwen3-vl:2b/4b/8b`, `qwen3.5:2b`). JSON answer (yes/no, object, colour); score = P(yes) from logprobs (Ollama 0.12.11+). |
 | `mock` | Colour heuristic, for the tests. |
 
 `--engine openvino` converts the image tower to OpenVINO (`pip install openvino`);
@@ -82,6 +83,32 @@ python tools/od_verifier/review.py --data tools/od_verifier/data/city --apply pa
 Opens the strongest disagreements between a local verifier and the remote VLM
 first. Until some labels are reviewed, "quality" means agreement with Qwen,
 not correctness.
+
+## Local VLM test on OmDet-Turbo candidates (ground truth, no API calls)
+
+For the local pipeline the verifier question is per track: "is this box really a
+car (and what colour)?". `from_runs.py` builds a dataset from OmDet-Turbo
+whole-frame detections (score ≥ 0.10) and the labelled clips, so the reference is
+ground truth, not Qwen. A built dataset, `data/omdet_wf` (233 crops: 177 objects,
+56 non-objects, from the ActiveTrack clip and the five synthetic clips) is on
+the i5; `data/` is git-ignored, so it is not in the repository.
+
+```
+ollama pull qwen3-vl:2b-instruct    # also qwen3-vl:4b-instruct, qwen3.5:2b (plain qwen3-vl:2b is the thinking build)
+python tools/od_verifier/evaluate.py --data tools/od_verifier/data/omdet_wf --crops tight20 ctx2box --latency-samples 5 --backends ollama:qwen3-vl:2b-instruct ollama:qwen3-vl:4b-instruct ollama:qwen3.5:2b
+python tools/od_verifier/colour_report.py --data tools/od_verifier/data/omdet_wf tools/od_verifier/data/omdet_wf/eval/answers_*.jsonl
+```
+
+Each crop is one Ollama call, so a full run is 233 calls per model and crop type;
+progress is printed every 10 crops. Try one model on part of the set first
+(`--limit 40`). If a model seems stuck, `python tools/od_verifier/ollama_check.py
+qwen3-vl:2b` sends one crop step by step (image, JSON schema, logprobs,
+think=False) and shows which step is slow. Each call times out after 180 s
+(`OLLAMA_TIMEOUT` to change).
+
+`colour_report.py` scores the colour answers on the "2 cars" clip (yellow and
+orange cars) and lists the object names given. `--threads N` sets Ollama's
+`num_thread`. Rebuild or extend the dataset with `from_runs.py` (see its header).
 
 ## Three-way comparison (Qwen / Jev / Vega)
 

@@ -1,0 +1,155 @@
+# Mission-intent test cases for tools/intent_eval/eval_intent.py
+#
+# intent : expected intent
+# need   : list of groups; each group is a list of acceptable words, and at least one
+#          object class must contain one of them (case-insensitive substring match)
+# canon  : acceptable canonical labels (substring match); omitted = not checked
+# attr   : words that must appear in the attributes (slim schema) or in
+#          colour_hint / size_qualifier (full schema); omitted = not checked
+#
+# For anomaly cases only the intent is scored, plus a non-empty scene or hint.
+
+- q: "Find all cars"
+  intent: object_detection
+  need: [[car]]
+  canon: [car, vehicle]
+
+- q: "Locate all camouflaged vehicles within 500m of a water source"
+  intent: object_detection
+  need: [[car, truck, tank, jeep, vehicle, van]]
+  canon: [vehicle]
+
+- q: "Show all buildings with roof-mounted antennas or solar arrays"
+  intent: object_detection
+  need: [[antenna, solar]]
+
+- q: "Count the people near the fence"
+  intent: object_detection
+  need: [[person, people, pedestrian, human]]
+  canon: [person, people, human]
+
+- q: "Where is the red truck?"
+  intent: object_detection
+  need: [[truck]]
+  canon: [truck, vehicle]
+  attr: [red]
+
+- q: "Find all animals in the field"
+  intent: object_detection
+  need: [[cow, cattle], [horse, sheep, goat, deer, dog]]
+  canon: [animal]
+
+- q: "Look for tractors and other farm machinery"
+  intent: object_detection
+  need: [[tractor]]
+  canon: [machine, vehicle, equipment, machinery, tractor]
+
+- q: "Find the white pickup that left the base"
+  intent: object_detection
+  need: [[pickup, truck]]
+  canon: [vehicle, truck, pickup]
+  attr: [white]
+
+- q: "Detect any boats on the shore"
+  intent: object_detection
+  need: [[boat]]
+  canon: [boat, vessel, watercraft]
+
+- q: "Are there any tanks or armoured vehicles on the ridge?"
+  intent: object_detection
+  need: [[tank], [armored, armoured, apc, military, personnel carrier]]
+  canon: [vehicle, tank]
+
+- q: "Find motorcycles"
+  intent: object_detection
+  need: [[motorcycle, motorbike]]
+  canon: [motorcycle, vehicle, motorbike]
+
+- q: "Locate trucks larger than a van"
+  intent: object_detection
+  need: [[truck]]
+  canon: [truck, vehicle]
+  attr: [large, big]
+
+- q: "Spot any tents or temporary shelters"
+  intent: object_detection
+  need: [[tent]]
+  canon: [shelter, tent, structure]
+
+- q: "Find the camels"
+  intent: object_detection
+  need: [[camel]]
+  canon: [camel, animal]
+
+- q: "Find storage tanks and fuel containers"
+  intent: object_detection
+  need: [[storage tank, fuel tank, tank], [container, drum, barrel, jerrycan, canister]]
+
+- q: "Search for small drones or quadcopters on the ground"
+  intent: object_detection
+  need: [[drone, quadcopter, uav]]
+  canon: [drone, uav, aircraft]
+
+- q: "Show me every bus"
+  intent: object_detection
+  need: [[bus]]
+  canon: [bus, vehicle]
+
+- q: "Find people on bicycles"
+  intent: object_detection
+  need: [[bicycle, bike, cyclist]]
+
+- q: "Find parked aircraft"
+  intent: object_detection
+  need: [[airplane, aircraft, plane, helicopter, jet]]
+  canon: [aircraft, airplane, plane]
+
+- q: "Find the orange car"
+  intent: object_detection
+  need: [[car]]
+  canon: [car, vehicle]
+  attr: [orange]
+
+- q: "Find large rocks"
+  intent: object_detection
+  need: [[rock, boulder, stone]]
+  canon: [rock, boulder, stone]
+  attr: [large, big]
+
+- q: "Find livestock"
+  intent: object_detection
+  need: [[cow, cattle], [sheep, goat, horse, pig]]
+  canon: [animal, livestock]
+
+- q: "מצא את כל המכוניות"            # find all the cars
+  intent: object_detection
+  need: [[car]]
+  canon: [car, vehicle]
+  lang: he
+
+- q: "חפש אנשים ליד הגדר"            # look for people near the fence
+  intent: object_detection
+  need: [[person, people, human, pedestrian]]
+  canon: [person, people, human]
+  lang: he
+
+- q: "איפה הטרקטור?"                  # where is the tractor?
+  intent: object_detection
+  need: [[tractor]]
+  lang: he
+
+- q: "Find anything unusual on this crop field"
+  intent: anomaly_detection
+
+- q: "This is an olive grove; flag anything that doesn't belong"
+  intent: anomaly_detection
+
+- q: "Desert area that is normally empty. Report anything out of place"
+  intent: anomaly_detection
+
+- q: "Detect anomalies on the runway"
+  intent: anomaly_detection
+
+- q: "שדה חקלאי. חפש כל דבר חריג"     # farm field, look for anything unusual
+  intent: anomaly_detection
+  lang: he

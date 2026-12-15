@@ -231,3 +231,6 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 out/
+
+# FastHTML session-signing key (generated at startup)
+.sesskey

@@ -201,7 +201,7 @@ def _build_map() -> None:
                 "fp_se_lat", "fp_se_lon", "fp_sw_lat", "fp_sw_lon",
             ]]
             n_frames = df["parent_path"].nunique()
-            logger.info(
+            logger.debug(
                 "Coverage: %d frames | %d tiles → building hull", n_frames, len(df)
             )
 
@@ -226,14 +226,14 @@ def _build_map() -> None:
                 if len(pts_clean) >= 3:
                     removed = len(pts) - len(pts_clean)
                     if removed:
-                        logger.info(
+                        logger.debug(
                             "Hull outlier filter: dropped %d of %d corners",
                             removed, len(pts),
                         )
                     pts = pts_clean
 
             hull_pts = _convex_hull(pts)
-            logger.info("Coverage hull: %d vertices", len(hull_pts))
+            logger.debug("Coverage hull: %d vertices", len(hull_pts))
 
             if hull_pts and len(hull_pts) >= 3:
                 folium.Polygon(
@@ -349,7 +349,7 @@ def _build_map() -> None:
     else:
         logger.warning("Map not replaced (file busy): %s", map_file)
     _state["map_version"] = int(time.time() * 1000)
-    logger.info("Map saved to %s (version %s)", map_file, _state["map_version"])
+    logger.debug("Map saved to %s (version %s)", map_file, _state["map_version"])
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Image / tile helpers

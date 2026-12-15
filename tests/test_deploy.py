@@ -82,12 +82,13 @@ def test_host_summary_is_one_line():
 
 # ── Ollama threads ────────────────────────────────────────────────────────────
 
-def test_ollama_thread_options():
+def test_ollama_load_options():
     from ai import intent
-    with mock.patch.object(intent.settings, "INTENT_OLLAMA_THREADS", 0):
-        assert intent._ollama_thread_options() == {}
-    with mock.patch.object(intent.settings, "INTENT_OLLAMA_THREADS", 4):
-        assert intent._ollama_thread_options() == {"num_thread": 4}
+    s = intent.settings
+    with mock.patch.object(s, "INTENT_OLLAMA_THREADS", 0), mock.patch.object(s, "INTENT_OLLAMA_USE_MMAP", None):
+        assert intent._ollama_load_options() == {}
+    with mock.patch.object(s, "INTENT_OLLAMA_THREADS", 4), mock.patch.object(s, "INTENT_OLLAMA_USE_MMAP", True):
+        assert intent._ollama_load_options() == {"num_thread": 4, "use_mmap": True}
 
 
 # ── Railway config files ──────────────────────────────────────────────────────

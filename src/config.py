@@ -129,6 +129,9 @@ class Settings(BaseSettings):
     INTENT_TIMEOUT_S:    float = 90.0      # local model on CPU; keyword fallback after this
     INTENT_OLLAMA_THREADS: int = 0         # Ollama num_thread per request; 0 = Ollama's choice. Set it
     #                                        in containers: Ollama may count the host's cores, not the quota
+    INTENT_OLLAMA_USE_MMAP: bool | None = None  # Ollama use_mmap per request; None = Ollama's choice.
+    #                                        Ollama loads CPU models into one malloc'd buffer (mmap off);
+    #                                        Railway's VMs refused that 1.9 GB block, a file mapping is not refused
 
     # ── Web access (deployment) ───────────────────────────────────────────────
     TAE_AUTH_USER:     str = ""   # HTTP basic auth for every route except /healthz; empty = off (laptop)

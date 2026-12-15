@@ -541,11 +541,18 @@ def _classify_keywords(user_query: str) -> ClassifiedQuery:
     )
 
 
-def _ollama_thread_options() -> dict:
-    """{"num_thread": n} when INTENT_OLLAMA_THREADS is set, else {}.  Sent with the
-    warm-up and every request alike: Ollama reloads the model when num_thread changes."""
+def _ollama_load_options() -> dict:
+    """Ollama load options from settings: num_thread (INTENT_OLLAMA_THREADS) and
+    use_mmap (INTENT_OLLAMA_USE_MMAP); unset ones are left to Ollama.  Sent with the
+    warm-up and every request alike: Ollama reloads the model when they change."""
+    opts: dict = {}
     n = int(getattr(settings, "INTENT_OLLAMA_THREADS", 0) or 0)
-    return {"num_thread": n} if n > 0 else {}
+    if n > 0:
+        opts["num_thread"] = n
+    mm = getattr(settings, "INTENT_OLLAMA_USE_MMAP", None)
+    if mm is not None:
+        opts["use_mmap"] = bool(mm)
+    return opts
 
 
 # ---------------------------------------------------------------------------
@@ -641,7 +648,7 @@ class IntentClassifier:
         import ollama
         ollama.Client(host=self.host, timeout=self.timeout_s).generate(
             model=self.ollama_model, prompt="", keep_alive=getattr(settings, "INTENT_KEEP_ALIVE", "10m"),
-            options=_ollama_thread_options())
+            options=_ollama_load_options())
 
     def cached(self, user_query: str) -> ClassifiedQuery | None:
         with self._lock:
@@ -679,7 +686,7 @@ class IntentClassifier:
             keep_alive=getattr(settings, "INTENT_KEEP_ALIVE", "10m"),
             messages=[{"role": "system", "content": SLIM_PROMPT},
                       {"role": "user", "content": user_query}],
-            options={"temperature": 0, "num_predict": 256, **_ollama_thread_options()},
+            options={"temperature": 0, "num_predict": 256, **_ollama_load_options()},
         )
         try:
             r = client.chat(**args, **kw)

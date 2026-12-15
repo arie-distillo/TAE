@@ -1401,6 +1401,18 @@ def healthz():
     return PlainTextResponse("ok")
 
 
+def _stream_source_error(url: str) -> str | None:
+    """None when ffmpeg can open the source here: a URL with a scheme (rtsp://,
+    rtmp://, srt://, http(s)://, udp://, file:...) or an existing file on this
+    machine.  A path from another computer (e.g. C:\\... typed into a deployed TAE)
+    would otherwise end the stream at once with 0 frames."""
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]+:(//|[^\\])", url) or Path(url).is_file():
+        return None
+    return (f"'{url}' is not a stream URL and not a file on the TAE server. "
+            "TAE reads files only from its own disk: upload the video instead, "
+            "or give an rtsp:// / rtmp:// / srt:// / http:// address.")
+
+
 @rt("/stream/start", methods=["POST"])
 async def stream_start(request: Request):
     """Start the live stream. Body: {url, lat, lon}"""
@@ -1412,6 +1424,9 @@ async def stream_start(request: Request):
         lon  = float(body.get("lon") or _state["map_center"][1])
         if not url:
             return JSONResponse({"ok": False, "error": "URL required"})
+        bad = _stream_source_error(url)
+        if bad:
+            return JSONResponse({"ok": False, "error": bad})
         wait_msg = _models_not_ready() or _mission_not_ready() or _analysis_not_finished()
         if wait_msg:
             return JSONResponse({"ok": False, "error": wait_msg})

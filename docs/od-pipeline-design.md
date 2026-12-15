@@ -130,7 +130,16 @@ Cross-tile NMS and the minimum box side (8 px) are unchanged. Geolocation change
 
 ### 8. Tracking (`track_stage`)
 
-Velocity-aware nearest-neighbour association per `canonical_label`, with track IDs derived from each track's first detection, so the IDs stay stable when the stream rebuilds the tracks after each frame. Motion is extrapolated over at most `TRACK_MAX_GAP_FRAMES` (4) sampling intervals; after a longer gap a track is matched only where it was last seen (5 m). Without this limit the cold-start gate (30 m/s × gap) linked different parked cars seen 69 s apart.
+Velocity-aware association per `canonical_label`, with track IDs derived from each track's first detection, so the IDs stay stable when the stream rebuilds the tracks after each frame. Motion is extrapolated over at most `TRACK_MAX_GAP_FRAMES` (4) sampling intervals; after a longer gap a track is matched only where it was last seen (5 m). Without this limit the cold-start gate (30 m/s × gap) linked different parked cars seen 69 s apart.
+
+A detection may join a track when it lies inside the track's gate around the predicted position and, with `TRACK_APPEARANCE`, looks compatible:
+
+- **Colour signature** of the box's inner 70 %: the share of bright (L > 200) and dark (L < 70) pixels and the median a/b in Lab. Full colour histograms did not work: the same dark car in sun and in shade differed as much as two different cars. The share of very bright pixels separates white/silver from dark reliably; a/b separates coloured objects and vegetation. A distance above `TRACK_COLOUR_MAX` (0.6) forbids the pair.
+- **Ground area** of the box from its four corners on the footprint. Axis-aligned boxes around oblique, rotated objects overstate it 4–6×, so it only rules out gross mismatches (ratio above `TRACK_SIZE_MAX_RATIO`); boxes touching the frame edge have no area.
+
+With `TRACK_ASSIGN = global`, all detections of one frame are paired with the open tracks at once (Hungarian, `scipy.optimize.linear_sum_assignment`), minimising the sum of distance/gate plus the weighted appearance terms; `greedy` keeps the old one-detection-at-a-time behaviour. Nothing in this logic depends on the object class.
+
+`tools/replay_tracks.py <mission>` re-runs only the tracker on a finished mission's saved detections (about a second), for comparing settings on real data. On the `cars` mission it fixed the white/dark car swap and kept a grass false positive out of a car track, which let the VLM reject it. It cannot separate two similar dark cars when one slows and turns between frames 9 s apart; shorter intervals between analysed frames are the remedy.
 
 ### 9. Per-track VLM (`ai/track_vlm.py`)
 
@@ -159,7 +168,7 @@ One detector call at a time, one VLM job at a time, and no queue that can grow w
 | Mission preparation | `_prepare_mission` | none | one background thread per mission change |
 | Background tiles (tiles mode only) | `BackgroundDetectionWorker` | unbounded (existing) | unchanged |
 
-The detector and the VLM never compute at the same time (`COMPUTE_LOCK` in `ai/detectors.py`): two torch calls in parallel threads of one process each start their own OpenMP thread team, and both then ran 5–60× slower (a 2 s detector call took 6–15 s, a 7 s check 59–110 s). A track check starts when no frame is running or waiting, and cannot be interrupted. While a live source runs, track checks are deferred to its end (`TRACK_VLM_IN_STREAM = defer`): in the first i5 run each check took 27–45 s and held up detection for 10–15 frames, which broke tracks apart. Clicks still run at once. A file source is read at its native rate (`ffmpeg -re`), and the end of the source is detected: the video panel then shows "source ended" and how many track checks remain. Without the deferral the schedule would be:
+The detector and the VLM never compute at the same time (`COMPUTE_LOCK` in `ai/detectors.py`): two torch calls in parallel threads of one process each start their own OpenMP thread team, and both then ran 5–60× slower (a 2 s detector call took 6–15 s, a 7 s check 59–110 s). A track check starts when no frame is running or waiting, and cannot be interrupted. While a live source runs, track checks are deferred to its end (`TRACK_VLM_IN_STREAM = defer`): in the first i5 run each check took 27–45 s and held up detection for 10–15 frames, which broke tracks apart. Clicks still run at once. A file source is read at its native rate (`ffmpeg -re`), and the end of the source is detected: the video panel header switches to "Stream ended", its footer counts the remaining track checks, and the navbar button shows "Analysing…" (disabled) until the last frame and every check are done; `/stream/start` is refused meanwhile. Without the deferral the schedule would be:
 
 ```
 time (s)        0     3     6     9     12
@@ -188,8 +197,14 @@ All settings live in `src/config.py` and can be overridden in `.env`. Settings r
 | `TRACK_VLM_BACKEND` | `local` | `local` (Qwen3-VL-2B), `remote` (OpenRouter `VLM_MODEL`) or `off` |
 | `LOCAL_VLM_MODEL` | `Qwen/Qwen3-VL-2B-Instruct` | Local VLM checkpoint |
 | `LOCAL_VLM_THREADS` | 8 | Torch threads for the VLM (it never runs beside the detector) |
-| `LOCAL_VLM_DTYPE` | `float32` | `bfloat16` only on CPUs with AVX-512 / AMX |
+| `LOCAL_VLM_DTYPE` | `auto` | `float32`, `bfloat16` (fast only with AVX512-BF16 / AMX), or `auto`: bfloat16 where the CPU has it natively, else float32 |
 | `TRACK_MAX_GAP_FRAMES` | 4 | Sampling intervals over which a track's motion is extrapolated |
+| `TRACK_ASSIGN` | `global` | `global`: per-frame minimum-cost assignment; `greedy`: old nearest-first |
+| `TRACK_APPEARANCE` | True | Colour and ground-size cues in association |
+| `TRACK_COLOUR_MAX` | 0.6 | Colour distance above which a detection never joins a track |
+| `TRACK_COLOUR_WEIGHT` | 1.0 | Weight of colour distance in the cost |
+| `TRACK_SIZE_MAX_RATIO` | 2.5 | Ground-area ratio above which a detection never joins |
+| `TRACK_SIZE_WEIGHT` | 0.2 | Weight of \|log area ratio\| in the cost |
 | `TRACK_VLM_THRESHOLD` | 0.5 | P(yes) needed to confirm a track or attribute |
 | `TRACK_VLM_MIN_DETECTIONS` | 1 | Detections a track needs before it is checked |
 | `TRACK_VLM_HIDE_REJECTED` | True | Rejected tracks leave the map and panels |
@@ -252,11 +267,15 @@ The pipeline ran end to end through the app's own routes on the ActiveTrack clip
 
 **Per-frame trace.** Each stream run writes `<mission>/trace.jsonl` (run_start, indexed, od_skipped, od_done with wait and detector times, vlm_queued, vlm_done, vlm_click), and the console shows one line per processed frame (`TAE.Trace`); per-step lines are now DEBUG.
 
+**i5 runs of the whole app (`cars` mission).** Detector 3–15 s per frame and VLM checks 27–41 s for the first ones, falling to 7 s, with RSS rising from 1.3 to 8.3 GB: Windows had paged the idle float32 VLM out, with 0.07–1.8 GB of the 16 GB free during runs. Memory, not CPU, set these times.
+
+**VLM precision** (`tools/vlm_dtype_check.py`, 233 labelled crops, cloud CPU with AVX512-BF16, 2 cores): bfloat16 187/233 correct at 1.5 s per crop; torch dynamic int8 (per-tensor or per-channel, with or without the vision tower) 136/233, changing 101 verdicts, so int8 is not offered.
+
 **Found and fixed during the runs.** With Ollama unreachable, the intent fallback chain was retried on every stream frame, adding 2–4 s each; keyword-fallback results are now reused for 5 minutes.
 
 ## Limitations, risks and TODO
 
-The main open risk is the VLM's cost on the i5: at 6–7 s per check it keeps up with new tracks only at a moderate rate, and it shares cores with the detector.
+The main open risk is the VLM's cost on the i5: at 6–7 s per check it keeps up with new tracks only at a moderate rate, it shares cores with the detector, and at 8 GB in float32 it is paged out when memory is short.
 
 - **Small objects.** A 4K frame is resized to the detector's input size; objects under about 20 px may be missed. `OD_INPUT_MODE = tiles` is the fallback, at about 1.7 s per tile.
 - **CPU sharing.** The detector and the VLM take turns (`COMPUTE_LOCK`). A running track check cannot be interrupted, so it can delay the next frame by up to 7 s on the i5.
@@ -267,7 +286,8 @@ The main open risk is the VLM's cost on the i5: at 6–7 s per check it keeps up
 
 **TODO (also in `src/TODO.md`)**
 
-- [ ] Faster local VLM: Qwen3-VL-2B int8/int4 via OpenVINO or llama.cpp's server (2–4× plausible, not measured)
+- [ ] Smaller/faster local VLM for CPUs without native bfloat16: llama.cpp GGUF Q8_0 server with logprobs (torch dynamic int8 measured and rejected)
+- [ ] Check the tracker's colour limits on other missions (grey and silver vehicles) with `tools/replay_tracks.py`
 - [ ] Measure attribute questions on real footage
 - [ ] Real footage with non-COCO objects, for the detector and the VLM
 - [ ] Native i5 timing of the intent parser with Ollama `qwen3.5:2b`

@@ -150,3 +150,16 @@ def test_motion_worker_backlog(tmp_path):
     assert w.backlog() == 1
     w._done_segs.add("seg_00002.mp4")
     assert w.backlog() == 0
+
+
+def test_fetch_inputs_copies_repo_sidecars(tmp_path):
+    import importlib.util, json
+    spec = importlib.util.spec_from_file_location("fetch_inputs", ROOT / "deploy" / "fetch_inputs.py")
+    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+    src = tmp_path / "src"; src.mkdir(); dst = tmp_path / "dst"; dst.mkdir()
+    (src / "clip.camera.json").write_text('{"sensor_w_mm": 27.3375, "focal_mm": 24.0}')
+    assert m.copy_sidecars(dst, src) == 1
+    assert json.loads((dst / "clip.camera.json").read_text())["focal_mm"] == 24.0
+    # the shipped ActiveTrack sidecar matches drongo's crop of a 1920-px overlay video
+    cam = json.loads((m.REPO_INPUTS / "dji_overlay_activetrack.camera.json").read_text())
+    assert cam["sensor_w_mm"] == round(36.0 * 1458 / 1920, 4) and cam["focal_mm"] == 24.0

@@ -8,6 +8,10 @@ are already there with a plausible size are skipped, so restarts cost nothing.
 
     TAE_INPUT_FILES="name.mp4=gdrive:<file id>;other.mov=https://host/path.mov"
 
+Small sidecars kept in the repo under deploy/inputs/ (e.g. <stem>.camera.json, the
+camera of a cropped clip) are copied next to the videos on every start, so a fix in the
+repo reaches the volume.
+
 A gdrive: source must be readable by link ("Anyone with the link: Viewer").  The script
 never fails the start: errors are logged and the app starts anyway.
 
@@ -71,13 +75,35 @@ def fetch(name: str, url: str, dest_dir: Path) -> bool:
     return True
 
 
+REPO_INPUTS = Path(__file__).resolve().parent / "inputs"
+
+
+def copy_sidecars(dest_dir: Path, src_dir: Path = REPO_INPUTS) -> int:
+    """Copy deploy/inputs/*.json next to the videos (overwriting: the repo is the source)."""
+    n = 0
+    for f in sorted(src_dir.glob("*.json")) if src_dir.is_dir() else []:
+        try:
+            shutil.copyfile(f, dest_dir / f.name)
+            n += 1
+        except OSError as exc:
+            print(f"fetch_inputs: sidecar {f.name} FAILED: {exc}")
+    if n:
+        print(f"fetch_inputs: {n} sidecar(s) copied to {dest_dir}")
+    return n
+
+
 def main() -> int:
     files = parse(os.environ.get("TAE_INPUT_FILES", ""))
-    if not files:
-        return 0
     dest_dir = Path(os.environ.get("TAE_INPUT_DIR")
                     or Path(os.environ.get("DATA_DIR", "data")) / "input")
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"fetch_inputs: cannot create {dest_dir}: {exc}")
+        return 0
+    copy_sidecars(dest_dir)
+    if not files:
+        return 0
     ok = sum(fetch(n, u, dest_dir) for n, u in files)
     print(f"fetch_inputs: {ok}/{len(files)} file(s) in {dest_dir}")
     return 0                                              # never block the app's start

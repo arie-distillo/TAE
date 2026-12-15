@@ -19,6 +19,7 @@ from types import GeneratorType
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import cv2
+import numpy as np
 import folium
 from fasthtml.common import *
 from monsterui.all import *
@@ -52,7 +53,7 @@ from ai.intent import (
 from ai.detection_pipeline import run_detection_pipeline, Track
 from ai.detection_session import commit_tracks, flush_to_map, stream_detect_and_commit
 from ai.query_handlers import handle_object_detection, handle_anomaly_query
-from ai.track_vlm import TrackVLMWorker
+from ai.track_vlm import TrackVLMWorker, LocalVLM
 from ai.detectors import get_detector, detector_busy
 from core.ingestion import needs_embeddings
 from core.od_worker import LatestFrameWorker
@@ -292,7 +293,15 @@ def _warm_up_models() -> None:
     th.join()
     if classes and "detector" in parts and not parts["detector"].startswith("failed"):
         get_detector().prepare(classes)            # encode the mission's class names
-    _run("vlm", lambda: _track_vlm.backend().load())
+    def _vlm():
+        b = _track_vlm.backend()
+        b.load()
+        if isinstance(b, LocalVLM):
+            # One real call: the first forward pass is far slower than the rest (39 s vs
+            # 0.7 s measured on Railway, bf16), and it would otherwise land on the
+            # mission's first track check.
+            b.p_yes(np.full((96, 96, 3), 127, np.uint8), "Is this an object? Answer Yes or No.")
+    _run("vlm", _vlm)
     _warmup["ready"].set()
     logger.info("Models ready in %.0f s: %s", time.perf_counter() - t0,
                 ", ".join(f"{k} {v}" for k, v in parts.items()) or "nothing to load")

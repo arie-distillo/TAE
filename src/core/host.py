@@ -65,6 +65,27 @@ def cgroup_memory_gb(text: str | None = None) -> float | None:
     return round(int(text.strip()) / 1e9, 2)
 
 
+def memory_policy() -> dict:
+    """Kernel memory accounting.  With vm.overcommit_memory=2 the kernel refuses an
+    allocation or private mapping once Committed_AS would pass CommitLimit, whatever
+    the cgroup limit says; loading a multi-GB model can fail with ENOMEM there."""
+    out: dict = {}
+    for name in ("overcommit_memory", "overcommit_ratio", "overcommit_kbytes"):
+        v = _read(f"/proc/sys/vm/{name}")
+        out[name] = int(v) if v and v.strip().lstrip("-").isdigit() else None
+    for line in (_read("/proc/meminfo") or "").splitlines():
+        key, _, rest = line.partition(":")
+        if key in ("MemTotal", "MemAvailable", "SwapTotal", "CommitLimit", "Committed_AS"):
+            out[key + "_gb"] = round(int(rest.split()[0]) / 1e6, 2)
+    try:
+        import resource
+        soft, _ = resource.getrlimit(resource.RLIMIT_AS)
+        out["rlimit_as_gb"] = None if soft == resource.RLIM_INFINITY else round(soft / 1e9, 2)
+    except (ImportError, ValueError, OSError):
+        out["rlimit_as_gb"] = None
+    return out
+
+
 def host_report() -> dict:
     flags = cpu_flags()
     return {
@@ -78,6 +99,7 @@ def host_report() -> dict:
         "avx512_bf16":   "avx512_bf16" in flags,
         "avx512f":       "avx512f" in flags,
         "railway":       bool(os.environ.get("RAILWAY_ENVIRONMENT_NAME")),
+        "memory_policy": memory_policy(),
     }
 
 
@@ -93,4 +115,8 @@ def host_summary() -> str:
         bf = "bf16 native (" + ("AMX" if r["amx"] else "AVX512-BF16") + ")"
     else:
         bf = "no native bf16" + (" (AVX-512)" if r["avx512f"] else "")
-    return f"{r['cpu_model']} | {cpu_txt} | {mem_txt} | {bf}"
+    mp = r["memory_policy"]
+    oc = ""
+    if mp.get("overcommit_memory") == 2:
+        oc = f" | strict overcommit, CommitLimit {mp.get('CommitLimit_gb')} GB"
+    return f"{r['cpu_model']} | {cpu_txt} | {mem_txt} | {bf}{oc}"

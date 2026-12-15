@@ -226,6 +226,7 @@ def main() -> int:
                                 if os.environ.get(k)}}
     print(f"Host:  {host_summary()}")
     report["host"] = host_report()
+    print(f"Memory policy: {report['host']['memory_policy']}")
     report["build"] = bench_build()
     b = report["build"]
     print(f"Build: ffmpeg={'yes' if b['ffmpeg'] else 'MISSING'}, "

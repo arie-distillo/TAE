@@ -118,3 +118,16 @@ def test_healthz_route_and_auth_wired_in_main():
     assert '@rt("/healthz")' in src
     assert "before=Beforeware(_auth_check)" in src
     assert "secret_key=settings.SESSION_SECRET" in src
+
+
+# ── re-sharded model lookup ───────────────────────────────────────────────────
+
+def test_local_model_path_prefers_resharded_copy(tmp_path):
+    from ai import detectors
+    with mock.patch.object(detectors, "SHARDED_DIR", tmp_path):
+        assert detectors.local_model_path("Qwen/Qwen3-VL-2B-Instruct") == "Qwen/Qwen3-VL-2B-Instruct"
+        d = tmp_path / "Qwen--Qwen3-VL-2B-Instruct"
+        d.mkdir()
+        assert detectors.local_model_path("Qwen/Qwen3-VL-2B-Instruct") == "Qwen/Qwen3-VL-2B-Instruct"  # no index yet
+        (d / "model.safetensors.index.json").write_text("{}")
+        assert detectors.local_model_path("Qwen/Qwen3-VL-2B-Instruct") == str(d)

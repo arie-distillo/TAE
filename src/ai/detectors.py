@@ -24,6 +24,7 @@ count is set at each call (OD_THREADS) because the per-track VLM uses another va
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 import threading
 import time
 
@@ -60,9 +61,25 @@ def _fix_meta_buffers(model) -> None:
 COMPUTE_LOCK = threading.Lock()
 
 
+# Re-sharded copies written at build time by deploy/prefetch_models.py (deployments only).
+SHARDED_DIR = Path(__file__).resolve().parents[2] / ".hf" / "sharded"
+
+
+def local_model_path(model_id: str) -> str:
+    """The build-time re-sharded copy of model_id when there is one, else model_id.
+
+    Why: safetensors maps a weights file as one private mapping.  On Railway's VM
+    runtime the guest starts with ~3.9 GB of RAM and grows on demand, and the kernel
+    refuses a single private mapping larger than RAM + swap at that moment, so the
+    4.25 GB Qwen3-VL-2B file fails with ENOMEM (measured) while 1 GB shards load."""
+    p = SHARDED_DIR / model_id.replace("/", "--")
+    return str(p) if (p / "model.safetensors.index.json").is_file() else model_id
+
+
 def hf_load(cls, model_id: str, **kw):
     """from_pretrained from the local Hugging Face cache first (no network calls,
     works offline); downloads only when the model is not cached yet."""
+    model_id = local_model_path(model_id)
     try:
         return cls.from_pretrained(model_id, local_files_only=True, **kw)
     except OSError:

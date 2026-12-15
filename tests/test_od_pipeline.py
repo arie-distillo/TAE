@@ -472,3 +472,17 @@ def test_frame_worker_learns_its_speed():
     w.submit("a", lambda: time.sleep(0.05))
     assert w.wait_idle(2)
     assert 0.04 < w.avg_s < 0.5
+
+
+def test_frame_worker_keeps_first_burst_before_any_timing():
+    from core.od_worker import LatestFrameWorker
+    w = LatestFrameWorker("t", max_backlog_s=10.0)       # avg_s == 0: nothing timed yet
+    gate, done, job = _gated_jobs()
+    keys = [f"f{i}" for i in range(9)]
+    w.submit(keys[0], job(keys[0]))
+    time.sleep(0.05)
+    for k in keys[1:]:
+        w.submit(k, job(k))
+    gate.set()
+    assert w.wait_idle(3)
+    assert done == keys and w.skipped == 0

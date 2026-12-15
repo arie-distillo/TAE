@@ -132,3 +132,21 @@ def test_local_model_path_prefers_resharded_copy(tmp_path):
         assert detectors.local_model_path("Qwen/Qwen3-VL-2B-Instruct") == "Qwen/Qwen3-VL-2B-Instruct"  # no index yet
         (d / "model.safetensors.index.json").write_text("{}")
         assert detectors.local_model_path("Qwen/Qwen3-VL-2B-Instruct") == str(d)
+
+
+# ── motion backlog (navbar "Analysing…" until motion has caught up) ───────────
+
+def test_motion_worker_backlog(tmp_path):
+    from core.motion_shim import MotionDetectionWorker
+    w = MotionDetectionWorker()
+    assert w.backlog() == 0                              # not running
+    seg = tmp_path / "live_segments"
+    seg.mkdir()
+    for i in range(3):
+        (seg / f"seg_{i:05d}.mp4").write_bytes(b"x")
+    w._running, w._segments_dir = True, seg              # as start() leaves them, without the thread
+    assert w.backlog() == 3
+    w._done_segs.update({"seg_00000.mp4", "seg_00001.mp4"})
+    assert w.backlog() == 1
+    w._done_segs.add("seg_00002.mp4")
+    assert w.backlog() == 0

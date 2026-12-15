@@ -186,6 +186,7 @@ class MotionDetectionWorker:
         self._processor:      Optional[MotionProcessor] = None
         self._frames_processed: int = 0
         self._segment_base_ms:  int = 0
+        self._done_segs: set[str] = set()      # segment names already processed (this stream)
         # det_scale and mode stored so _process_segment can pass them through
         self._det_scale: float = 0.5
         self._mode:      str   = "mog2"
@@ -212,6 +213,7 @@ class MotionDetectionWorker:
         self._on_segment_done = on_segment_done
         self._frames_processed = 0
         self._segment_base_ms  = 0
+        self._done_segs        = set()
         self._logged_state: dict = {}   # track_id -> (confirmed, wf_status) last logged
 
         cfg = _cfg_from_settings()
@@ -279,10 +281,19 @@ class MotionDetectionWorker:
     def frames_processed(self) -> int:
         return self._frames_processed
 
+    def backlog(self) -> int:
+        """Segments of the current stream not yet processed (the one being processed
+        included); 0 when the worker is not running.  Lets the UI keep "Analysing…"
+        until motion detection has caught up with the end of the source."""
+        if not self._running or not self._segments_dir or not self._segments_dir.exists():
+            return 0
+        names = {p.name for p in self._segments_dir.glob("*.mp4")}
+        return len(names - set(self._done_segs))
+
     # ── Segment watcher loop (identical logic to old implementation) ──────────
 
     def _loop(self) -> None:
-        processed_segments: set[str] = set()
+        processed_segments = self._done_segs
 
         while self._running:
             time.sleep(POLL_INTERVAL_S)

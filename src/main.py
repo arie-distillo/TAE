@@ -346,10 +346,12 @@ def _analysis_not_finished() -> str | None:
         return None
     od_busy = not _od_worker.idle()
     vlm     = _track_vlm.pending() if _track_vlm.enabled else 0
-    if not od_busy and not vlm:
+    motion  = _motion_worker.backlog()
+    if not od_busy and not vlm and not motion:
         return None
     parts = (["the last frame"] if od_busy else []) + \
-            ([f"{vlm} VLM check(s)"] if vlm else [])
+            ([f"{vlm} VLM check(s)"] if vlm else []) + \
+            ([f"motion detection on {motion} segment(s)"] if motion else [])
     return "Finishing the previous stream: " + ", ".join(parts) + " left"
 
 _init_services(db, analyst, _main_get_search_lib, spatial)   # ← pass the local one

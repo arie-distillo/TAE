@@ -27,7 +27,6 @@ from typing import Callable
 
 logger = logging.getLogger("TAE.ODWorker")
 
-_FIRST_GUESS_S = 2.0      # cost per frame assumed before the first one has been timed
 _EMA_ALPHA     = 0.3
 
 
@@ -44,16 +43,18 @@ class LatestFrameWorker:
         self.last_s        = 0.0
         self.avg_s         = 0.0          # EMA of the job time; sizes the backlog
 
-    def _per_frame_s(self) -> float:
-        return self.avg_s if self.avg_s > 0 else _FIRST_GUESS_S
-
     def _over_budget(self) -> bool:
         n = len(self._jobs)
         if n <= 1:
             return False
         if self.max_backlog_s <= 0:
             return True                               # one-slot mode
-        return n * self._per_frame_s() > self.max_backlog_s
+        if self.avg_s <= 0:
+            # Nothing timed yet: a guess would drop frames of the first burst for
+            # nothing (3 of 9 on Railway with a 2 s guess, measured 0.4 s).  One
+            # segment's burst is bounded, and the first timing comes within it.
+            return False
+        return n * self.avg_s > self.max_backlog_s
 
     def submit(self, key: str, fn: Callable[[], None]) -> None:
         with self._cv:

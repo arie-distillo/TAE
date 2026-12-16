@@ -1642,16 +1642,19 @@ def stream_updates():
     src_running = stream_mgr.running
     od_busy     = not _od_worker.idle()
     vlm_waiting = _track_vlm.pending()      # track checks and motion static checks
+    motion_left = _motion_worker.backlog()  # motion detection runs behind the source
     if src_running:
         status_text = "● LIVE  PROCESSING"
-    elif od_busy or vlm_waiting:
+    elif od_busy or vlm_waiting or motion_left:
         parts = (["detecting the last frame"] if od_busy else []) + \
-                ([f"{vlm_waiting} track(s) waiting for the VLM"] if vlm_waiting else [])
+                ([f"{vlm_waiting} track(s) waiting for the VLM"] if vlm_waiting else []) + \
+                ([f"motion detection on {motion_left} segment(s)"] if motion_left else [])
         status_text = "■ SOURCE ENDED · " + ", ".join(parts)
     else:
         status_text = "■ SOURCE ENDED · analysis complete"
     return {
-        "running":     src_running or od_busy or bool(vlm_waiting),   # keep refreshing until done
+        # keep refreshing until done: the same conditions as _analysis_not_finished()
+        "running":     src_running or od_busy or bool(vlm_waiting) or bool(motion_left),
         "source_ended": not src_running,
         "status_text": status_text,
         "pending":     bool(pending),

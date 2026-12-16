@@ -141,7 +141,7 @@ def _track_to_dict(t) -> dict:
     conf = t.confidence
     if t.wf_status == "unverifiable":
         map_color = "#7a7aff"           # unverifiable (no telemetry to test it); hidden with MOTION_SHOW_UNVERIFIED=False
-    if conf >= 0.85:
+    elif conf >= 0.85:
         map_color = "#00cc44"
     elif conf >= 0.60:
         map_color = "#ffaa00"
@@ -446,6 +446,7 @@ class MotionDetectionWorker:
 
         cap.release()
         self._segment_base_ms += int(frame_local_idx * 1000 / src_fps)
+        self._persist_and_rebuild()          # the segment's last frames reach the map now
         logger.info(
             "MotionWorker: %s done  %d frames  %d confirmed track(s)",
             seg_path.name, frame_local_idx,

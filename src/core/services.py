@@ -27,6 +27,7 @@ import traceback
 import uuid
 from pathlib import Path
 from typing import Callable
+import threading
 import time
 
 import cv2
@@ -42,6 +43,7 @@ from config import Settings
 settings = Settings()
 
 logger = logging.getLogger("TAE.Services")
+_MAP_WRITE_LOCK = threading.Lock()     # _build_map: one map.html swap at a time
 
 # ── Map tile configuration ────────────────────────────────────────────────────
 _MAPBOX_TOKEN = os.environ.get(
@@ -337,17 +339,21 @@ def _build_map() -> None:
     ))
 
     map_file = paths.maps / "map.html"
-    # write a temporary file and swap it in, so /map never reads a half-written map
-    tmp_file = map_file.with_suffix(".tmp.html")
-    m.save(str(tmp_file))
-    for _ in range(5):
-        try:
-            os.replace(tmp_file, map_file)
-            break
-        except PermissionError:          # Windows: a reader has the file open for a moment
-            time.sleep(0.05)
-    else:
-        logger.warning("Map not replaced (file busy): %s", map_file)
+    # write a temporary file and swap it in, so /map never reads a half-written map.
+    # The motion, detection and request threads all rebuild the map: each write gets its
+    # own temp file, and one swap happens at a time.
+    tmp_file = map_file.with_name(f"map.{os.getpid()}.{threading.get_ident()}.tmp.html")
+    with _MAP_WRITE_LOCK:
+        m.save(str(tmp_file))
+        for _ in range(5):
+            try:
+                os.replace(tmp_file, map_file)
+                break
+            except PermissionError:          # Windows: a reader has the file open for a moment
+                time.sleep(0.05)
+        else:
+            logger.warning("Map not replaced (file busy): %s", map_file)
+            tmp_file.unlink(missing_ok=True)
     _state["map_version"] = int(time.time() * 1000)
     logger.debug("Map saved to %s (version %s)", map_file, _state["map_version"])
 

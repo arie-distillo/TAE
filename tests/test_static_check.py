@@ -125,3 +125,28 @@ def test_off_by_default_and_wired_in_main():
     assert settings.MOTION_STATIC_CHECK is False and settings.MOTION_STATIC_P == 0.7
     src = (Path(__file__).resolve().parents[1] / "src" / "main.py").read_text(encoding="utf-8")
     assert "runner=_track_vlm.submit_call" in src and "_motion_worker.make_static_checker" in src
+
+
+def test_updates_poll_waits_for_motion_and_map_is_rebuilt_per_segment():
+    root = Path(__file__).resolve().parents[1] / "src"
+    main = (root / "main.py").read_text(encoding="utf-8")
+    body = main.split('@rt("/stream/updates")')[1].split("@rt(")[0]
+    assert "_motion_worker.backlog()" in body and "bool(motion_left)" in body
+    shim = (root / "core" / "motion_shim.py").read_text(encoding="utf-8")
+    assert "self._segment_base_ms += int(frame_local_idx * 1000 / src_fps)\n        self._persist_and_rebuild()" in shim
+
+
+def test_map_writes_use_their_own_temp_file(tmp_path, monkeypatch):
+    """Two threads rebuilding the map at once must not share a temp file."""
+    from core import services
+    src = (Path(services.__file__)).read_text(encoding="utf-8")
+    assert "threading.get_ident()" in src and "with _MAP_WRITE_LOCK:" in src
+
+
+def test_unverifiable_tracks_keep_their_colour():
+    from core.motion_shim import _track_to_dict
+    t = SimpleNamespace(wf_best_h_m=-1.0, geo_history=[(1.0, 2.0)], camera_history=[], confidence=0.95,
+                        wf_status="unverifiable", track_id=1, hit_count=3, suppressed=False,
+                        suppressed_by="", static_p=-1.0, wf_variance_m=-1.0, wf_chi2=-1.0,
+                        res_chi=[], res_locked=False)
+    assert _track_to_dict(t)["map_color"] == "#7a7aff"

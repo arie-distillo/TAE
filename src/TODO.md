@@ -71,6 +71,7 @@
 - [] Some panels are being erratically resized and/or repositionned after certain actions
 - [] Motion tracks on the map - make tooltip more meaningful. Show confidence, remove non-important data
 - [] Motion tracks on the map - show only tracks with confidence above threshold (default = 70%) 
+- [] Motion tracks on the map - colour by what is actually known, not by `confidence`: one colour for tracks the static check (MOTION_STATIC_CHECK) kept, another for tracks not checked yet; confidence only in the tooltip. Today green / amber / orange-red = confidence ≥0.85 / 0.60-0.85 / <0.60 (`_track_to_dict` in core/motion_shim.py), and it is miscalibrated: the city1 bird is amber (0.78), most clutter is amber or green, the ActiveTrack followed car is green. Confidence comes mostly from the fixed-point chi-square test, whose noise model is ~40x too optimistic (claude/motion-false-alarms.md). Revisit the 70% threshold above for the same reason.
 - [] Refactor Create Mission drawer
 
 ## Deployment

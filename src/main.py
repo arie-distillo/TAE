@@ -185,6 +185,17 @@ _track_vlm = TrackVLMWorker(
 )
 
 
+def _static_check_on() -> bool:
+    """Motion appearance check (core/static_check.py): local VLM only, crops stay here."""
+    return bool(settings.MOTION_STATIC_CHECK) and settings.TRACK_VLM_BACKEND == "local"
+
+
+if _static_check_on():
+    from core.static_check import StaticChecker
+    _motion_worker.make_static_checker = lambda: StaticChecker(
+        _track_vlm.backend(), runner=_track_vlm.submit_call, p_static=settings.MOTION_STATIC_P)
+
+
 def _od_params(definition: str):
     """Mission definition -> ObjectDetectionParams (cached by the classifier), or None."""
     if not definition:
@@ -268,7 +279,7 @@ def _warmup_parts() -> dict:
         parts["detector"] = "waiting"
     if getattr(settings, "INTENT_PROVIDER", "ollama") == "ollama":
         parts["intent"] = "waiting"
-    if _track_vlm.enabled and settings.TRACK_VLM_BACKEND == "local":
+    if (_track_vlm.enabled or _static_check_on()) and settings.TRACK_VLM_BACKEND == "local":
         parts["vlm"] = "waiting"
     return parts
 
@@ -345,7 +356,7 @@ def _analysis_not_finished() -> str | None:
     if stream_mgr.running:
         return None
     od_busy = not _od_worker.idle()
-    vlm     = _track_vlm.pending() if _track_vlm.enabled else 0
+    vlm     = _track_vlm.pending()          # track checks and motion static checks
     motion  = _motion_worker.backlog()
     if not od_busy and not vlm and not motion:
         return None
@@ -1630,7 +1641,7 @@ def stream_updates():
     chat_msgs = _state.pop("stream_chat_queue", [])
     src_running = stream_mgr.running
     od_busy     = not _od_worker.idle()
-    vlm_waiting = _track_vlm.pending() if _track_vlm.enabled else 0
+    vlm_waiting = _track_vlm.pending()      # track checks and motion static checks
     if src_running:
         status_text = "● LIVE  PROCESSING"
     elif od_busy or vlm_waiting:

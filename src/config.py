@@ -209,6 +209,12 @@ class Settings(BaseSettings):
     #                                           3 (old default) let parallax artefacts
     #                                           confirm before the WF test could run.
     MOTION_PROCESS_SCALE:     float = 0.5     # detect-resolution scale factor
+    # Appearance check of movers (core/static_check.py): the local VLM is asked whether a
+    # track that passed the geometric tests is part of the static scene (crane, tree, kerb...);
+    # P(static) >= MOTION_STATIC_P hides it.  ~1.2 s of VLM time per track on Railway; off by
+    # default (16 Dec 2026, 56 labelled tracks: hides ~40 % of clutter, no mover hidden, thin margin).
+    MOTION_STATIC_CHECK: bool  = False
+    MOTION_STATIC_P:     float = 0.7
     MOTION_MIN_CONFIDENCE:    float = 0.70 # minimum confidence to show a track in
     #                                        the Monitor panel / recorded video.
     #                                        Tracks below this are tracked and saved

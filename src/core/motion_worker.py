@@ -139,6 +139,7 @@ class MotionProcessor:
         self._seen_track_ids: set = set()
         self._vlm_snapshots: list[tuple] = []
         self._vlm_suppressed = 0
+        self.static_checker = None     # core.static_check.StaticChecker, set by the caller
         self._proc_count = 0
         self._frame_times: list[float] = []
         self._t_last: float = time.time()
@@ -397,6 +398,11 @@ class MotionProcessor:
                 if track.confirmed:
                     residual_motion.decide(track, cfg)
 
+        # ── Appearance: is a remaining mover a static part of the scene? (core/static_check.py) ──
+        if self.static_checker is not None and pose_is_measured and tracks:
+            self.static_checker.observe(tracks, frame, det_to_full, frame_ms,
+                                        all_tracks=self._tracker.all_confirmed_ever)
+
         if isolation_radius_px > 0:
             active_conf = [t for t in tracks if t.confirmed and t.wf_status == "clear"]
             for t in active_conf:
@@ -593,6 +599,7 @@ class MotionProcessor:
             "suppressed_tracks":  n_sup,
             "visible_movers":     len(all_conf) - n_sup,
             "vlm_suppressed":     self._vlm_suppressed,
+            "static_hidden":      sum(1 for t in self._tracker.all_confirmed_ever if t.wf_status == "static"),
             "warp_failures":      self._warp_failures,
             "vegetation_filtered": self._vegetation_filtered,
             "diff_gap_median":    float(np.median(self._gaps)) if self._gaps else None,

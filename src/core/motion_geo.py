@@ -108,6 +108,8 @@ def classify(track, cfg) -> None:
     obs = track.obs
     if track.wf_status == "clear" and track.wf_locked:
         return
+    if track.wf_status == "static":          # core/static_check.py verdict: final
+        return
     if len(obs) < 8:
         return
     C = np.array([o.C for o in obs]); d = np.array([o.d for o in obs])

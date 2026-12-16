@@ -68,6 +68,14 @@ def cmd_run(a) -> None:
     det_scale = cfg.PROCESS_SCALE
     mode = getattr(settings, "MOTION_MODE", "mog2")
     proc = MotionProcessor(cfg)
+    checker = None
+    if a.static_check:                     # appearance check, synchronous (core/static_check.py)
+        from ai.track_vlm import LocalVLM
+        from core.static_check import StaticChecker
+        vlm = LocalVLM(); vlm.load()
+        from config import settings as _s
+        checker = StaticChecker(vlm, p_static=_s.MOTION_STATIC_P, debug_dir=out / "static")
+        proc.static_checker = checker
 
     cap = cv2.VideoCapture(str(video))
     if not cap.isOpened():
@@ -115,6 +123,8 @@ def cmd_run(a) -> None:
         writer.release()
     elapsed = time.time() - t0
 
+    if checker is not None:
+        checker.apply(proc.all_tracks_ever())    # verdicts for the last frames
     tracks = proc.all_tracks_ever()
     by_status: dict[str, int] = {}
     for t in tracks:
@@ -129,6 +139,7 @@ def cmd_run(a) -> None:
         "confirmed": len(tracks), "by_wf_status": by_status,
         "shown_on_map": sum(1 for t in tracks if t.wf_status == "clear"),
         "stats": proc.stats(),
+        "static_check": None if checker is None else {str(k): v for k, v in sorted(checker.results.items())},
         "versions": {"python": platform.python_version(), "opencv": cv2.__version__,
                      "numpy": np.__version__, "platform": platform.platform()},
     }
@@ -245,6 +256,8 @@ def main() -> None:
     r.add_argument("--out", required=True); r.add_argument("--max-frames", type=int, default=0)
     r.add_argument("--no-video", action="store_true", help="do not write motion.mp4 (MOTION_SAVE_VIDEO)")
     r.add_argument("--fps", type=float, default=None, help="override MOTION_PROCESS_FPS (0 = every frame)")
+    r.add_argument("--static-check", action="store_true",
+                   help="run the VLM static-scene check on movers (local VLM, synchronous)")
     g = sp.add_parser("gate", help="pass/fail against tests/motion_gate.json")
     g.add_argument("run_dirs", nargs="+", help="run output folders, e.g. output/motion_replay/x/city1-25-40_auto")
     m = sp.add_parser("compare"); m.add_argument("a"); m.add_argument("b")

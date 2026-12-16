@@ -432,7 +432,7 @@ class MotionTrack:
     miss_count:  int  = 0
     confirmed:   bool = False
     suppressed:  bool = False  # True = classified as world-fixed → hidden from output
-    wf_status:      str   = "pending"  # "pending" | "clear" | "world_fixed" | "unverifiable" | "unlocatable"
+    wf_status:      str   = "pending"  # "pending" | "clear" | "world_fixed" | "unverifiable" | "unlocatable" | "static"
     wf_chi2:        float = -1.0       # reduced chi-square of the fixed-point fit (fixed_point method)
     wf_locked:      bool  = False      # "clear" with strong evidence: not re-tested (asymmetric rule)
     obs:            list  = field(default_factory=list)  # core.motion_geo.Observation per located hit
@@ -448,6 +448,7 @@ class MotionTrack:
     # Diagnostics of the fixed-point fit (core/motion_geo.py)
     wf_variance_m: float = -1.0   # minimum world-frame variance (m); -1 = not yet tested
     wf_best_h_m:   float = -1.0   # altitude (m) that minimised variance
+    static_p:      float = -1.0   # P(static part of the scene) from core/static_check.py; -1 = not asked
     suppressed_by: str   = ""     # "world_fixed" | "range" | "vlm" | ""
     confidence:    float = 0.0    # [0, 1] — certainty this is a genuine mover (updated by WF test)
     # VLM classification support

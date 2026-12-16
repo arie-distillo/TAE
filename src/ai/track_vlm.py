@@ -348,9 +348,22 @@ class TrackVLMWorker:
             return {"text": "The VLM did not answer in time.", "ms": timeout_s * 1e3}
         return job.result or {"text": "No answer.", "ms": 0}
 
+    def submit_call(self, key: str, fn: Callable[[], None]) -> None:
+        """Queue fn() on the VLM thread at track priority (e.g. a motion track's static
+        check, core/static_check.py): it waits for the detector like a track check,
+        yields to clicks, and counts as pending.  Dropped by reset()."""
+        if settings.TRACK_VLM_BACKEND == "off":
+            return
+        with self._cv:
+            heapq.heappush(self._heap, _Job(PRIO_TRACK, next(self._seq), "call", key,
+                                            {"fn": fn, "generation": self.generation}))
+            self._cv.notify()
+            self._ensure_thread()
+
     def pending(self) -> int:
-        """Track checks not finished yet: queued plus the one running."""
-        return sum(1 for j in self._heap if j.kind == "track") + (1 if self._running_track else 0)
+        """Track checks and calls not finished yet: queued plus the one running."""
+        return (sum(1 for j in self._heap if j.kind in ("track", "call"))
+                + (1 if self._running_track else 0))
 
     def _trim(self) -> None:
         """Keep at most TRACK_VLM_QUEUE_MAX track jobs; drop the oldest (they can be
@@ -376,8 +389,8 @@ class TrackVLMWorker:
                 while not self._heap:
                     self._cv.wait()
                 job = heapq.heappop(self._heap)
-                self._running_track = job.kind == "track"   # counted as pending while it waits/runs
-            if job.kind == "track":
+                self._running_track = job.kind in ("track", "call")   # pending while it waits/runs
+            if job.kind in ("track", "call"):
                 t_end = time.monotonic() + _DETECTOR_WAIT_MAX_S
                 preempted = False
                 while True:
@@ -400,6 +413,9 @@ class TrackVLMWorker:
             try:
                 if job.kind == "track":
                     self._run_track(job)
+                elif job.kind == "call":
+                    if job.data["generation"] == self.generation:      # not from a reset stream
+                        job.data["fn"]()
                 else:
                     self._run_click(job)
             except Exception as exc:
@@ -408,7 +424,7 @@ class TrackVLMWorker:
                     self.state[job.key] = {"status": "error", "reason": str(exc)[:120]}
                 job.result = {"text": f"VLM error: {exc}", "ms": 0}
             finally:
-                if job.kind == "track":
+                if job.kind in ("track", "call"):
                     self._running_track = False
                 if job.done is not None:
                     job.done.set()

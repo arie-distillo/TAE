@@ -154,6 +154,7 @@ def _track_to_dict(t) -> dict:
             "suppressed":    t.suppressed,
             "suppressed_by": t.suppressed_by,
             "wf_status":     t.wf_status,
+            "static_p":      round(getattr(t, "static_p", -1.0), 3),
             "confidence":    round(t.confidence, 3),
             "wf_variance_m": round(t.wf_variance_m, 4) if t.wf_variance_m >= 0 else None,
             "wf_chi2":       round(t.wf_chi2, 2) if t.wf_chi2 >= 0 else None,
@@ -222,6 +223,8 @@ class MotionDetectionWorker:
         self._video_writer = None             # annotated video (MOTION_SAVE_VIDEO), opened on the first frame
 
         self._processor = MotionProcessor(cfg)
+        if self.make_static_checker is not None:      # core/static_check.py, set by main
+            self._processor.static_checker = self.make_static_checker()
 
         # Reset _state motion keys
         _state["motion_tracks"]      = {}
@@ -292,11 +295,31 @@ class MotionDetectionWorker:
 
     # ── Segment watcher loop (identical logic to old implementation) ──────────
 
+    make_static_checker: Optional[Callable[[], object]] = None
+
+    def _publish_tracks(self) -> None:
+        shown = [t for t in self._processor.all_tracks_ever()
+                 if t.confirmed and (t.wf_status == "clear" or (
+                     t.wf_status == "unverifiable"
+                     and getattr(settings, "MOTION_SHOW_UNVERIFIED", True)))]
+        _state["motion_tracks"] = {t.track_id: _track_to_dict(t) for t in shown}
+
+    def _apply_static_verdicts(self) -> None:
+        """Verdicts that arrive after the last frame (core/static_check.py)."""
+        chk = getattr(self._processor, "static_checker", None) if self._processor else None
+        if chk is None or not chk.has_verdicts():
+            return
+        if chk.apply(self._processor.all_tracks_ever()):
+            self._publish_tracks()
+            self._persist_and_rebuild()
+            _state["_stream_updates_pending"] = True
+
     def _loop(self) -> None:
         processed_segments = self._done_segs
 
         while self._running:
             time.sleep(POLL_INTERVAL_S)
+            self._apply_static_verdicts()
             if not self._segments_dir or not self._segments_dir.exists():
                 continue
 
@@ -400,13 +423,7 @@ class MotionDetectionWorker:
                         )
 
                 # ── Update _state ─────────────────────────────────────────────
-                all_tracks = [t for t in self._processor.all_tracks_ever()
-                              if t.confirmed and (t.wf_status == "clear" or (
-                                  t.wf_status == "unverifiable"
-                                  and getattr(settings, "MOTION_SHOW_UNVERIFIED", True)))]
-                _state["motion_tracks"] = {
-                    t.track_id: _track_to_dict(t) for t in all_tracks
-                }
+                self._publish_tracks()
                 _state["motion_last_frame"]  = self._encode_monitor(annotated)
                 self._write_video(annotated, src_fps)
                 self._frames_processed      += 1

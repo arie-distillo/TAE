@@ -43,15 +43,11 @@ def test_source_problem(tmp_path):
     assert sources.is_local_video(str(video)) and not sources.is_local_video("rtsp://h")
 
 
-def test_sidecar_and_upload_names(tmp_path):
+def test_sidecar(tmp_path):
     video = tmp_path / "clip.mp4"; video.write_bytes(b"x")
     assert sources.sidecar_of(video) is None
     (tmp_path / "clip.SRT").write_text("1")
     assert sources.sidecar_of(video).name == "clip.SRT"
-    assert sources.upload_name_problem("a.MP4") is None
-    assert sources.upload_name_problem("a.srt") is None
-    assert sources.upload_name_problem("a.jpg")
-    assert sources.input_dir(tmp_path).name == "input"
 
 
 def test_mission_source_persists_and_migrates(tmp_path):

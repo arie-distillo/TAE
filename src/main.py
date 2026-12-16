@@ -30,8 +30,7 @@ from config import settings, MissionPaths
 from core.mission import MissionManager, Mission
 from core.sources import (VIDEO_EXTS as _VIDEO_EXTS, is_url as _is_url,
                           source_problem as _source_problem, sidecar_of as _sidecar_of,
-                          is_local_video as _is_local_video,
-                          upload_name_problem as _upload_name_problem)
+                          is_local_video as _is_local_video)
 from core.spatial import SpatialEngine
 from core.database import TacticalDatabase
 from ai.vlm import TacticalAnalyst
@@ -666,7 +665,7 @@ def _status_badge() -> FT:
         txt     = f"Index ready · {_state['frame_count']} frames"
     else:
         dot_cls = "sdot"
-        txt     = "No data yet · set a Source and press Start"
+        txt     = "No data yet · set a stream source and press Start"
     return Span(
         Span(cls=dot_cls),
         txt,
@@ -738,15 +737,14 @@ def _fmt_mission_date(created_at: str) -> str:
     return d.strftime("%b %d")
 
 
-# Mission create / save / archive / delete / switch: close the drawer at once, show the
-# navbar "Processing…" indicator, then reload the page so the drawer, the Missions
-# dropdown and the panels all show the new state (or report the error).
-_MISSION_ACTION = {
-    "hx_swap":                 "none",
-    "hx_indicator":            "#upload-ind",
-    "hx-on::before-request":   "missionActionStart()",
-    "hx-on::after-request":    "missionActionDone(event)",
-}
+def _mission_request(method: str, url: str, busy: str, fields: str = "",
+                     keep_drawer: bool = False) -> str:
+    """onclick for a mission action (switch, create, save, archive, delete): the
+    browser shows `busy` over the page, asks first if the action would stop a run,
+    then reloads the page so every panel shows the new state.  `fields` is a CSS
+    selector of the inputs to send."""
+    return (f"missionRequest({json.dumps(method)}, {json.dumps(url)}, {json.dumps(fields)}, "
+            f"{json.dumps(busy)}, {'true' if keep_drawer else 'false'})")
 
 
 def _navbar(ingested: bool = False, frame_count: int = 0, mission=None) -> FT:
@@ -767,8 +765,9 @@ def _navbar(ingested: bool = False, frame_count: int = 0, mission=None) -> FT:
                 style="display:flex;flex-direction:column;min-width:0",
             ),
             cls="m-item" + (" m-item-active" if is_active else ""),
-            hx_post=f"/missions/{m.id}/activate",
-            **_MISSION_ACTION,
+            onclick=("toggleMissionDrop(event)" if is_active else
+                     _mission_request("POST", f"/missions/{m.id}/activate",
+                                      f"Switching to {m.name}…")),
         ))
 
     # "Show archived" row + "New mission" row
@@ -821,7 +820,7 @@ def _navbar(ingested: bool = False, frame_count: int = 0, mission=None) -> FT:
         status_txt = f"Index ready · {frame_count} frames"
     else:
         dot_cls    = "sdot"
-        status_txt = "No data yet · set a Source and press Start"
+        status_txt = "No data yet · set a stream source and press Start"
 
     return Div(
         Span("TAE", cls="brand"),
@@ -868,7 +867,6 @@ def _settings_drawer_content(mission: Mission | None, is_new: bool = False) -> F
     title    = "New mission" if is_new else name_val
 
     save_route  = "/missions" if is_new else f"/missions/{mid}"
-    save_method = "hx_post" if is_new else "hx_patch"
     save_label  = "Create" if is_new else "Save"
 
     danger = [] if is_new else [
@@ -876,8 +874,8 @@ def _settings_drawer_content(mission: Mission | None, is_new: bool = False) -> F
         Div(
             Span("Danger zone", cls="drawer-label"),
             Button("Archive mission", cls="arch-btn",
-                   hx_post=f"/missions/{mid}/archive",
-                   **_MISSION_ACTION),
+                   onclick=_mission_request("POST", f"/missions/{mid}/archive",
+                                            "Archiving the mission…")),
             Button("Delete mission…", cls="del-btn",
                    onclick="toggleDeleteConfirm()"),
             Div(
@@ -885,9 +883,10 @@ def _settings_drawer_content(mission: Mission | None, is_new: bool = False) -> F
                 Input(id="del-confirm-input", name="del-confirm-input",
                       cls="del-confirm-input", placeholder=name_val),
                 Button("Permanently delete", cls="del-go",
-                       hx_post=f"/missions/{mid}/delete",
-                       hx_include="#del-confirm-input",
-                       **_MISSION_ACTION),
+                       onclick=_mission_request("POST", f"/missions/{mid}/delete",
+                                                "Deleting the mission…",
+                                                fields="#del-confirm-input",
+                                                keep_drawer=True)),
                 cls="del-confirm",
                 id="del-confirm-box",
             ),
@@ -953,35 +952,25 @@ def _settings_drawer_content(mission: Mission | None, is_new: bool = False) -> F
         ),
         Div(cls="drawer-sep"),
         Div(
-            Span("Source", cls="drawer-label"),
-            Div(
-                Input(
-                    id="drawer-source", name="source", cls="drawer-input",
-                    value=source_val,
-                    placeholder="Video file on the TAE server, or rtsp:// / rtmp:// URL",
-                    onchange="sourceInfo()",
-                    style="flex:1;min-width:0;font-family:var(--font-mono);font-size:11px",
-                ),
-                Button("Upload…", type="button", cls="src-upload-btn",
-                       title="Upload a video (and its .srt) to the TAE server",
-                       onclick="document.getElementById('source-file').click()"),
-                style="display:flex;gap:6px;align-items:stretch",
+            Span("Stream source", cls="drawer-label"),
+            Input(
+                id="drawer-source", name="source", cls="drawer-input",
+                value=source_val,
+                placeholder="rtsp:// or rtmp:// URL, or a video file path",
+                onchange="sourceInfo()",
+                style="font-size:11px",
             ),
-            Input(type="file", id="source-file", multiple=True,
-                  accept=".mp4,.mov,.avi,.mkv,.srt,.SRT",
-                  style="display:none", onchange="uploadSource(this)"),
             Div(id="source-info", cls="drawer-hint"),
-            Span("Start runs this source. A file with a .srt next to it (same name) or "
-                 "embedded DJI telemetry is placed on the map frame by frame.",
-                 cls="drawer-hint"),
             cls="drawer-section",
         ),
         Div(
             Button(
                 save_label, cls="drawer-save-btn",
-                **{save_method: save_route,
-                   "hx_include": "#drawer-name,#drawer-definition,#drawer-source,[name='intents']",
-                   **_MISSION_ACTION},
+                onclick=_mission_request(
+                    "POST" if is_new else "PATCH", save_route,
+                    "Creating the mission…" if is_new else "Saving…",
+                    fields="#drawer-name,#drawer-definition,#drawer-source,[name='intents']",
+                    keep_drawer=True),
             ),
             style="padding:4px 16px 12px",
         ),
@@ -1095,7 +1084,7 @@ def _chat_panel(collapsed: bool = False) -> FT:
         )
  
     msgs_area = Div(
-        _msg("TAE ready. Set the mission Source in Mission settings (⚙) and press Start; "
+        _msg("TAE ready. Set the stream source in Mission settings (⚙) and press Start; "
              "then query in natural language.", "sys"),
         id="tae-msgs",
         cls="chat-msgs",
@@ -1426,7 +1415,7 @@ def stream_panel():
                   style="font-size:28px;color:var(--muted);display:block;margin-bottom:10px"),
                 Div("Stream stopped",
                     style="font-size:12px;color:var(--muted);margin-bottom:6px"),
-                Div("Set the Source in Mission settings (⚙), then press Start.",
+                Div("Set the stream source in Mission settings (⚙), then press Start.",
                     style="font-size:10px;color:var(--border);line-height:1.5"),
                 style="text-align:center;padding:32px 20px",
             ),
@@ -1465,15 +1454,15 @@ def source_info(source: str = ""):
     """One line saying what a mission Source points at, for the settings drawer."""
     source = _strip_quotes(source)
     if not source:
-        return {"ok": False, "text": "No source yet: enter a file path or URL, or Upload… a video."}
+        return {"ok": True, "text": ""}
     problem = _source_problem(source)
     if problem:
         return {"ok": False, "text": problem}
     if _is_url(source):
-        return {"ok": True, "text": "Live stream URL · positions use a fixed anchor "
-                                    "(no telemetry in the stream)"}
+        return {"ok": True, "text": "Live stream · no telemetry in the stream: "
+                                    "positions use a fixed anchor"}
     f = Path(source)
-    parts = [f"File · {f.stat().st_size / 1e6:.0f} MB"]
+    parts = ["Video file"]
     try:
         import subprocess as _sp
         res = _sp.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
@@ -1495,44 +1484,6 @@ def source_info(source: str = ""):
     else:
         parts.append("no telemetry: positions use a fixed anchor")
     return {"ok": True, "text": " · ".join(parts)}
-
-
-@rt("/sources/upload", methods=["POST"])
-async def sources_upload(request: Request):
-    """Save uploaded video(s) and .srt sidecars in the input folder, unchanged.
-    Returns {source: path of the (first) video} for the Source field."""
-    from starlette.responses import JSONResponse
-    form  = await request.form()
-    files = [f for f in form.getlist("files") if getattr(f, "filename", "")]
-    if not files:
-        return JSONResponse({"error": "No file received."}, status_code=400)
-    from core.sources import input_dir
-    dest_dir, saved, video = input_dir(settings.DATA_DIR), [], None
-    limit = _MAX_UPLOAD_MB * 1024 * 1024
-    for f in files:
-        name = Path(f.filename).name                 # no directories from the client
-        ext  = Path(name).suffix.lower()
-        bad  = _upload_name_problem(name)
-        if bad:
-            return JSONResponse({"error": bad}, status_code=400)
-        dest = dest_dir / name
-        tmp  = dest.with_name(dest.name + ".part")
-        size = 0
-        with open(tmp, "wb") as out:
-            while chunk := await f.read(1 << 20):
-                size += len(chunk)
-                if size > limit:
-                    out.close()
-                    tmp.unlink(missing_ok=True)
-                    return JSONResponse({"error": f"{name} is larger than {_MAX_UPLOAD_MB} MB."},
-                                        status_code=413)
-                out.write(chunk)
-        os.replace(tmp, dest)
-        saved.append(name)
-        if ext in _VIDEO_EXTS and video is None:
-            video = dest
-    logger.info("Source upload: %s -> %s", saved, dest_dir)
-    return JSONResponse({"source": str(video) if video else "", "saved": saved})
 
 
 @rt("/serve_source")
@@ -1563,7 +1514,7 @@ async def stream_start(request: Request):
         lon  = float(body.get("lon") or _state["map_center"][1])
         if not url:
             return JSONResponse({"ok": False, "no_source": True,
-                                 "error": "This mission has no Source: set one in Mission settings."})
+                                 "error": "This mission has no stream source: set one in Mission settings."})
         problem = _source_problem(url)
         if problem:
             return JSONResponse({"ok": False, "error": problem})
@@ -1920,11 +1871,11 @@ def video_panel_content():
 
     if paths is None or not (video_files or src_is_file):
         if src and not src_is_file and _is_url(src):
-            hint = "Source is a live URL: press Start to see it here."
+            hint = "Live stream: press Start to see it here."
         elif src:
             hint = _source_problem(src) or ""
         else:
-            hint = "No Source for this mission yet: set one in Mission settings (⚙)."
+            hint = "No stream source yet: set one in Mission settings (⚙)."
         return (
             Div(
                 Span("Video Playback",
@@ -2238,14 +2189,20 @@ def _end_run(reason: str) -> None:
     if not (_run_active() or _motion_worker.active):   # an idle motion worker still
         return                                          # holds this mission's folder
     logger.info("Ending the run of mission '%s' (%s)", _state.get("mission_name"), reason)
+    t0, steps = time.perf_counter(), []
+
+    def _step(name: str) -> None:
+        steps.append(f"{name} {time.perf_counter() - t0:.1f}s")
+
     _run_epoch[0] += 1                  # detector jobs queued before now are dropped
     _od_worker.clear()
-    _bg_worker.stop()
+    _bg_worker.stop();      _step("tiles")
     if stream_mgr.running:
-        stream_mgr.stop()
-    _motion_worker.stop()
-    if not _od_worker.wait_idle(timeout_s=60):
-        logger.warning("Detector still busy after 60 s; its frame may be lost")
+        stream_mgr.stop();  _step("source")
+    _motion_worker.stop();  _step("motion")
+    if not _od_worker.wait_idle(timeout_s=30):
+        logger.warning("Detector still busy after 30 s; its frame may be lost")
+    _step("detector")
     _track_vlm.reset()                  # queued checks dropped, a running one discarded
     paths = _state.get("mission_paths")
     if paths:
@@ -2255,6 +2212,30 @@ def _end_run(reason: str) -> None:
             _save_detections(paths.detections)
         except Exception as exc:
             logger.warning("Saving the ended run failed: %s", exc)
+    _step("saved")
+    logger.info("Run ended: %s", ", ".join(steps))
+
+
+def _run_activity() -> str:
+    """What the active mission's run is doing, for the confirmation question."""
+    if stream_mgr.running:
+        return "running"
+    left = _analysis_not_finished()
+    if left:
+        return "finishing its analysis (" + left.split(": ", 1)[-1] + ")"
+    return "finishing its analysis"
+
+
+def _needs_stop(action: str, stop_run: bool):
+    """409 asking the user to confirm stopping the active mission's run, or None
+    when there is no run or the user has confirmed (stop_run)."""
+    if stop_run or not _run_active():
+        return None
+    from starlette.responses import JSONResponse
+    name = _state.get("mission_name") or "The current mission"
+    return JSONResponse({"needs_stop": True,
+                         "text": f"Mission '{name}' is {_run_activity()}.\n\n"
+                                 f"Stop it and {action}?"}, status_code=409)
 
 
 def _switch_mission(m: Mission) -> None:
@@ -2265,11 +2246,15 @@ def _switch_mission(m: Mission) -> None:
 
 
 @rt("/missions/{mission_id}/activate", methods=["POST"])
-def mission_activate(mission_id: str):
+def mission_activate(mission_id: str, stop_run: str = ""):
     m = mission_mgr.get(mission_id)
+    if m and m.id != _state.get("mission_id"):
+        ask = _needs_stop(f"switch to '{m.name}'", bool(stop_run))
+        if ask:
+            return ask
     if m:
         _switch_mission(m)
-    return ""   # caller reloads the page (missionActionDone)
+    return ""   # the page reloads (missionRequest)
 
 
 @rt("/missions", methods=["POST"])
@@ -2282,6 +2267,9 @@ async def mission_create(request: Request):
     problem = _source_problem(source)
     if problem:
         return Response(problem, status_code=400)
+    ask = _needs_stop(f"create '{name}'", bool(form.get("stop_run")))
+    if ask:
+        return ask
     mid   = uuid.uuid4().hex
     paths = MissionPaths.for_mission(settings.DATA_DIR, _mission_folder(name, mid))
     definition = (form.get("definition") or "").strip()
@@ -2298,7 +2286,7 @@ async def mission_create(request: Request):
         m = mission_mgr.get(m.id) or m
     # blocking work (LanceDB, map) runs off the event loop, so other requests keep flowing
     await run_in_threadpool(_switch_mission, m)
-    return ""   # caller reloads the page (missionActionDone)
+    return ""   # the page reloads (missionRequest)
 
 
 @rt("/missions/{mission_id}", methods=["PATCH"])
@@ -2316,16 +2304,17 @@ async def mission_update(mission_id: str, request: Request):
     problem = _source_problem(source or "")
     if problem:
         return Response(problem, status_code=400)
-    # what the run uses cannot change under it: refuse, rather than half-apply
-    if mission_id == _state.get("mission_id") and _run_active():
+    # what the run uses cannot change under it: stop the run first (asked), or keep it
+    if mission_id == _state.get("mission_id"):
         changed = [lbl for lbl, new, old in (
             ("intents",    intents,    cur.allowed_intents),
             ("definition", definition, cur.definition),
             ("source",     source,     cur.source)) if new is not None and new != old]
         if changed:
-            return Response("Stop the run first: " + ", ".join(changed) +
-                            " cannot change while the mission is running or finishing "
-                            "its analysis. The name can.", status_code=409)
+            ask = _needs_stop("save the new " + ", ".join(changed), bool(form.get("stop_run")))
+            if ask:
+                return ask
+            await run_in_threadpool(_end_run, "mission settings changed")
     mission_mgr.update(mission_id, name=name, allowed_intents=intents,
                        definition=definition, source=source)
     # Keep live state in sync if this is the active mission
@@ -2342,9 +2331,12 @@ async def mission_update(mission_id: str, request: Request):
 
 
 @rt("/missions/{mission_id}/archive", methods=["POST"])
-def mission_archive(mission_id: str):
+def mission_archive(mission_id: str, stop_run: str = ""):
     # If archiving the active mission, fall back to another active one
     if mission_id == _state.get("mission_id"):
+        ask = _needs_stop("archive it", bool(stop_run))
+        if ask:
+            return ask
         mission_mgr.archive(mission_id)
         others = mission_mgr.list_active()
         if others:
@@ -2366,8 +2358,12 @@ async def mission_delete(mission_id: str, request: Request):
         logger.warning("Delete rejected: typed %r != %r", confirm_name, m.name)
         return Response(f'Type the mission name "{m.name}" exactly to delete it.',
                         status_code=400)
+    if mission_id == _state.get("mission_id"):
+        ask = _needs_stop("delete it", bool(form.get("stop_run")))
+        if ask:
+            return ask
     await run_in_threadpool(_delete_mission, m)
-    return ""   # caller reloads the page (missionActionDone)
+    return ""   # the page reloads (missionRequest)
 
 
 def _delete_mission(m: Mission) -> None:
@@ -2424,8 +2420,8 @@ def missions_archived():
                 Span(m.name, cls="m-item-name", style="color:var(--muted)"),
                 Span("archived", cls="m-item-date"),
                 cls="m-item",
-                hx_post=f"/missions/{m.id}/activate",
-                **_MISSION_ACTION,
+                onclick=_mission_request("POST", f"/missions/{m.id}/activate",
+                                         f"Switching to {m.name}…"),
             )
         )
     return *items,

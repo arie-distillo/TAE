@@ -609,19 +609,18 @@ html, body {
 .drawer-input:focus, .drawer-textarea:focus { border-color: var(--blue); }
 .drawer-textarea { resize: vertical; min-height: 80px; }
 .drawer-hint { font-size: 10px; color: var(--muted); line-height: 1.6; }
-#source-info { overflow-wrap: anywhere; min-height: 16px; }
-.src-upload-btn {
-  background: var(--bg3);
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 0 12px;
-  cursor: pointer;
-  font-size: 11px;
-  font-family: var(--font-mono);
-  white-space: nowrap;
+#source-info { overflow-wrap: anywhere; }
+#source-info:empty { display: none; }
+#mission-busy {
+  position: fixed; inset: 0; z-index: 10000;
+  background: rgba(5, 8, 15, .55);
+  display: flex; align-items: center; justify-content: center;
 }
-.src-upload-btn:hover { border-color: var(--blue); }
+.mission-busy-box {
+  display: flex; align-items: center; gap: 10px;
+  background: var(--bg2); border: 1px solid var(--border); border-radius: 8px;
+  padding: 14px 20px; font-family: var(--font-mono); font-size: 12px; color: var(--text);
+}
 
 .drawer-save-btn {
   background: var(--blue);
@@ -1581,34 +1580,6 @@ function sourceInfo() {
     }).catch(function(){});
 }
 
-// Upload a video (and its .srt) to the server's input folder; the Source field
-// then points at the uploaded video.  The mission keeps it after Save / Create.
-function uploadSource(input) {
-  if (!input.files || !input.files.length) return;
-  var out = document.getElementById('source-info');
-  var fd  = new FormData();
-  for (var i = 0; i < input.files.length; i++) fd.append('files', input.files[i]);
-  var xhr = new XMLHttpRequest();
-  xhr.open('POST', '/sources/upload');
-  xhr.upload.onprogress = function(e) {
-    if (out && e.lengthComputable)
-      out.textContent = 'Uploading\u2026 ' + Math.round(100 * e.loaded / e.total) + '%';
-  };
-  xhr.onload = function() {
-    var d = {};
-    try { d = JSON.parse(xhr.responseText); } catch (e) {}
-    if (xhr.status === 200 && d.source !== undefined) {
-      if (d.source) document.getElementById('drawer-source').value = d.source;
-      sourceInfo();
-    } else if (out) {
-      out.textContent = d.error || ('Upload failed (HTTP ' + xhr.status + ')');
-      out.style.color = '#f87171';
-    }
-    input.value = '';
-  };
-  xhr.onerror = function() { if (out) { out.textContent = 'Upload failed'; out.style.color = '#f87171'; } };
-  xhr.send(fd);
-}
 
 function closeDrawer() {
   var overlay = document.getElementById('drawer-overlay');
@@ -1617,19 +1588,60 @@ function closeDrawer() {
   if (panel)   panel.classList.remove('open');
 }
 
-// Mission create / save / archive / delete / switch (hx-on attrs from _MISSION_ACTION)
-function missionActionStart() {
-  closeDrawer();
-  var drop = document.getElementById('mission-drop');
-  if (drop) drop.classList.remove('open');
+// ── Mission actions: switch, create, save, archive, delete ───────────────────
+// The overlay stays until the page reloads, so a slow switch (a run being stopped)
+// never looks like nothing happened.  When the server answers 409 {needs_stop},
+// the mission has a run going: ask, and send again with stop_run=1 if confirmed.
+function _missionBusy(text) {
+  var o = document.getElementById('mission-busy');
+  if (!text) { if (o) o.remove(); return; }
+  if (!o) {
+    o = document.createElement('div');
+    o.id = 'mission-busy';
+    o.innerHTML = '<div class="mission-busy-box"><span class="spinner"></span><span></span></div>';
+    document.body.appendChild(o);
+  }
+  o.querySelector('.mission-busy-box span:last-child').textContent = text;
 }
 
-function missionActionDone(evt) {
-  var xhr = evt.detail && evt.detail.xhr;
-  if (evt.detail && evt.detail.successful) { location.reload(); return; }
-  var msg = (xhr && xhr.responseText) ? xhr.responseText
-          : (xhr && xhr.status ? 'HTTP ' + xhr.status : 'no response from TAE');
-  alert('Mission action failed: ' + msg.slice(0, 300));
+function _missionFields(selector) {
+  var fd = new FormData();
+  if (!selector) return fd;
+  document.querySelectorAll(selector).forEach(function(el) {
+    if (!el.name) return;
+    if ((el.type === 'checkbox' || el.type === 'radio') && !el.checked) return;
+    fd.append(el.name, el.name === 'source' ? stripQuotes(el.value) : el.value);
+  });
+  return fd;
+}
+
+function missionRequest(method, url, fields, busyText, keepDrawer) {
+  var drop = document.getElementById('mission-drop');
+  if (drop) drop.classList.remove('open');
+  if (!keepDrawer) closeDrawer();
+  var send = function(stopRun) {
+    var fd = _missionFields(fields);
+    if (stopRun) fd.append('stop_run', '1');
+    _missionBusy(stopRun ? 'Stopping the run… then ' + busyText.charAt(0).toLowerCase()
+                           + busyText.slice(1) : busyText);
+    return fetch(url, {method: method, body: fd})
+      .then(function(r){ return r.text().then(function(t){ return {status: r.status, ok: r.ok, text: t}; }); });
+  };
+  var handle = function(res) {
+    if (res.ok) { location.reload(); return; }
+    _missionBusy(null);
+    var d = null;
+    try { d = JSON.parse(res.text); } catch (e) {}
+    if (res.status === 409 && d && d.needs_stop) {
+      if (confirm(d.text)) return send(true).then(handle);
+      return;
+    }
+    alert((res.text || ('HTTP ' + res.status)).slice(0, 400));
+  };
+  send(false).then(handle).catch(function(e) {
+    _missionBusy(null);
+    alert('No answer from TAE: ' + e);
+  });
 }
 
 function toggleDeleteConfirm() {

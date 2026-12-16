@@ -1,11 +1,11 @@
 """
-core/sources.py — a mission's video Source.
+core/sources.py — a mission's stream source.
 
-A Source is what Start runs: a video file on the TAE server, or a stream URL
-(rtsp://, rtmp://, srt://, http(s)://, udp://, file:...).  A file gets per-frame
+The stream source is what Start runs: a stream URL (rtsp://, rtmp://, srt://,
+http(s)://, udp://, file:...) or a video file path, read as a stream.  A file gets per-frame
 positions when it has telemetry: a .srt sidecar with the same name, or a DJI
-telemetry track embedded in the video.  Videos uploaded from the browser are kept
-in DATA_DIR/input, shared by all missions.
+telemetry track embedded in the video.  A file source is a path that TAE itself
+can open (on Railway: a file on its volume).
 """
 from __future__ import annotations
 
@@ -36,8 +36,7 @@ def source_problem(source: str) -> str | None:
         return None
     f = Path(source)
     if not f.is_file():
-        return (f"File not found on the TAE server: {source}. A file on another "
-                "computer has to be uploaded first (Upload…).")
+        return f"File not found: {source}"
     if f.suffix.lower() not in VIDEO_EXTS:
         return f"Not a video file ({', '.join(sorted(VIDEO_EXTS))}): {source}"
     return None
@@ -54,17 +53,3 @@ def sidecar_of(video: Path) -> Path | None:
         if c.is_file():
             return c
     return None
-
-
-def upload_name_problem(name: str) -> str | None:
-    """Uploads may hold only videos and .srt sidecars."""
-    ext = Path(name).suffix.lower()
-    if ext in VIDEO_EXTS or ext == ".srt":
-        return None
-    return f"Only video files and .srt sidecars: {name}"
-
-
-def input_dir(data_dir: str | Path) -> Path:
-    d = Path(data_dir) / "input"
-    d.mkdir(parents=True, exist_ok=True)
-    return d

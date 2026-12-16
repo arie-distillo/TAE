@@ -28,6 +28,10 @@ from starlette.concurrency import run_in_threadpool
 
 from config import settings, MissionPaths
 from core.mission import MissionManager, Mission
+from core.sources import (VIDEO_EXTS as _VIDEO_EXTS, is_url as _is_url,
+                          source_problem as _source_problem, sidecar_of as _sidecar_of,
+                          is_local_video as _is_local_video,
+                          upload_name_problem as _upload_name_problem)
 from core.spatial import SpatialEngine
 from core.database import TacticalDatabase
 from ai.vlm import TacticalAnalyst
@@ -588,7 +592,26 @@ def _restore_state() -> None:
 
     if view is not None:
         _state["map_center"], _state["map_zoom"] = view
+    elif not _state.get("ingested"):
+        start = _source_start_position(_get_active_mission())
+        if start:                     # never run: open on the area the Source covers
+            _state["map_center"], _state["map_zoom"] = start, 16
     _build_map()            # this mission's map, also when it has no data yet
+
+
+def _source_start_position(m) -> list | None:
+    """First telemetry position of the mission's Source file, or None."""
+    src = (m.source if m else "") or ""
+    if not _is_local_video(src):
+        return None
+    try:
+        from core.georef import srt_frames_from_video
+        frames = srt_frames_from_video(Path(src)) or []
+        f0 = next((f for f in frames if f.lat and f.lon), None)
+        return [f0.lat, f0.lon] if f0 else None
+    except Exception as exc:
+        logger.debug("No start position from %s: %s", src, exc)
+        return None
 
 
 def _load_map_view(paths) -> tuple[list, int] | None:
@@ -1435,12 +1458,6 @@ def healthz():
     waiting for model warm-up (readiness for missions is _models_not_ready)."""
     from starlette.responses import PlainTextResponse
     return PlainTextResponse("ok")
-
-
-from core.sources import (VIDEO_EXTS as _VIDEO_EXTS, is_url as _is_url,
-                          source_problem as _source_problem, sidecar_of as _sidecar_of,
-                          is_local_video as _is_local_video,
-                          upload_name_problem as _upload_name_problem)
 
 
 @rt("/source_info")

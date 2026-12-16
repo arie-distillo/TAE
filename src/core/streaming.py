@@ -172,47 +172,51 @@ class StreamManager:
             logger.info("GeoContext: fixed anchor (%.6f, %.6f), no telemetry", lat, lon)
         self.is_file_source = Path(url).is_file()
 
-        # ── Probe for embedded djmd telemetry ─────────────────────────────────
+        # ── Per-frame telemetry: SRT sidecar or embedded track (files only) ───
+        # A file with telemetry runs the per-frame path (Path B): frames are taken
+        # from video segments and each gets its own pose from the pre-parsed track.
+        # ffmpeg cannot copy the djmd track into mp4 segments (codec_id=NONE is
+        # rejected by the muxer), so the track is always parsed from the source
+        # once, here.  Live URLs and files without telemetry use the fixed anchor
+        # (Path A).
         djmd_idx = self._detect_djmd(url)
-        with self._lock:
-            self._telemetry_enabled = djmd_idx is not None
-            self._seg_done = {}
-            if djmd_idx is not None:
-                self._seg_consumers.add("telemetry")      # the per-frame telemetry loop below
+        source_telem: list = []
+        telem_kind = ""
+        if self.is_file_source:
+            try:
+                from core.georef import srt_frames_from_video
+                source_telem = srt_frames_from_video(Path(url), step_ms=33) or []
+                if source_telem:
+                    telem_kind = "drongo (SRT sidecar or embedded)"
+            except Exception as exc:
+                logger.warning("Telemetry pre-parse (drongo) failed: %s", exc)
+        if not source_telem and djmd_idx is not None:
+            try:
+                from core.video import DJIProtobufParser
+                source_telem = DJIProtobufParser().parse(Path(url)) or []
+                if source_telem:
+                    telem_kind = "djmd protobuf"
+            except Exception as exc:
+                logger.warning("djmd pre-parse failed: %s", exc)
+        per_frame = bool(source_telem)
 
-        if djmd_idx is not None:
+        with self._lock:
+            self._telemetry_enabled = per_frame
+            self._seg_done = {}
+            if per_frame:
+                self._seg_consumers.add("telemetry")      # the per-frame telemetry loop below
+        self._source_telem = source_telem
+
+        if per_frame:
             seg_dir = segments_dir or (hls_dir.parent / "live_segments")
             seg_dir.mkdir(parents=True, exist_ok=True)
             with self._lock:
                 self._segments_dir = seg_dir
-
-            # Pre-parse all djmd telemetry from the source.
-            # ffmpeg cannot copy the djmd track to mp4 segments (codec_id=NONE
-            # is rejected by the mp4 muxer), so we parse the source directly
-            # and supply the full SRTFrame list to VideoSampler per segment.
-            try:
-                from core.georef import srt_frames_from_video
-                from core.video import DJIProtobufParser
-                self._source_telem = (srt_frames_from_video(Path(url), step_ms=33)
-                                      or DJIProtobufParser().parse(Path(url)))
-                logger.info(
-                    "Pre-parsed %d djmd telemetry frames from source",
-                    len(self._source_telem),
-                )
-            except Exception as exc:
-                logger.warning("djmd pre-parse failed: %s", exc)
-                self._source_telem = []
-
-            logger.info(
-                "djmd stream at index %d — per-frame real-time path active",
-                djmd_idx,
-            )
+            logger.info("Telemetry: %d frames from %s — per-frame path active",
+                        len(source_telem), telem_kind)
         else:
-            self._source_telem = []
-            logger.info(
-                "No djmd stream in '%s' — fixed GPS anchor (%.6f, %.6f)",
-                url, lat, lon,
-            )
+            logger.info("No telemetry in '%s' — fixed GPS anchor (%.6f, %.6f)",
+                        url, lat or 0.0, lon or 0.0)
 
         # ── ffmpeg command ────────────────────────────────────────────────────
         m3u8      = hls_dir / "stream.m3u8"
@@ -239,7 +243,7 @@ class StreamManager:
             str(m3u8),
         ]
 
-        if djmd_idx is None:
+        if not per_frame:
             # Path A: JPEG frames at fixed interval
             cmd += [
                 "-map", "0:v:0",
@@ -284,7 +288,7 @@ class StreamManager:
 
         threading.Thread(target=self._read_stderr, args=(proc,), daemon=True).start()
 
-        if djmd_idx is None:
+        if not per_frame:
             t = threading.Thread(
                 target=self._process_frames, args=(frames_dir, lat, lon), daemon=True,
             )
@@ -293,7 +297,7 @@ class StreamManager:
                 target=self._process_segments, args=(seg_dir, frames_dir), daemon=True,
             )
         t.start()
-        logger.info("Stream started: %s (telemetry=%s)", url, djmd_idx is not None)
+        logger.info("Stream started: %s (telemetry=%s)", url, per_frame)
 
     def stop(self) -> None:
         with self._lock:

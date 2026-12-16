@@ -56,6 +56,7 @@ class Mission:
     segment_count:    int  = 0
     scene_context:    str  = ""   # optional operator hint for anomaly queries
     definition:       str  = ""   # natural-language mission goal; auto-applied on ingestion
+    source:           str  = ""   # video source: a file on the TAE server or a stream URL
     last_accessed:    Optional[int] = None  # Unix ms; None until first activation
 
     def allows(self, intent: str) -> bool:
@@ -110,7 +111,8 @@ class MissionManager:
                     segment_count    INTEGER NOT NULL DEFAULT 0,
                     scene_context    TEXT    NOT NULL DEFAULT '',
                     definition       TEXT    NOT NULL DEFAULT '',
-                    last_accessed    INTEGER            -- Unix ms, NULL until first activation
+                    last_accessed    INTEGER,           -- Unix ms, NULL until first activation
+                    source           TEXT    NOT NULL DEFAULT ''
                 )
             """)
 
@@ -124,6 +126,12 @@ class MissionManager:
             try:
                 conn.execute("ALTER TABLE missions ADD COLUMN definition TEXT NOT NULL DEFAULT ''")
                 logger.info("Migrated missions table: added definition column")
+            except sqlite3.OperationalError:
+                pass
+
+            try:
+                conn.execute("ALTER TABLE missions ADD COLUMN source TEXT NOT NULL DEFAULT ''")
+                logger.info("Migrated missions table: added source column")
             except sqlite3.OperationalError:
                 pass
 
@@ -157,6 +165,7 @@ class MissionManager:
             scene_context    = row["scene_context"] or "",
             definition       = row["definition"] or "",
             last_accessed    = row["last_accessed"],
+            source           = (row["source"] if "source" in row.keys() else "") or "",
         )
 
     # ── Create ────────────────────────────────────────────────────────────────
@@ -255,8 +264,10 @@ class MissionManager:
         allowed_intents: list[str] | None = None,
         scene_context:   str | None = None,
         definition:      str | None = None,
+        source:          str | None = None,
     ) -> None:
-        """Update editable mission fields (called from the settings drawer)."""
+        """Update editable mission fields (called from the settings drawer).
+        None leaves a field unchanged; "" clears definition or source."""
         sets, vals = [], []
         if name is not None:
             sets.append("name=?");            vals.append(name.strip())
@@ -266,6 +277,8 @@ class MissionManager:
             sets.append("scene_context=?");   vals.append(scene_context)
         if definition is not None:
             sets.append("definition=?");      vals.append(definition.strip())
+        if source is not None:
+            sets.append("source=?");          vals.append(source.strip())
         if not sets:
             return
         vals.append(mission_id)

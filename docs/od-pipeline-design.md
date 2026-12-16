@@ -46,9 +46,9 @@ All three inputs end in the same detector call; they differ in how frames arrive
 
 | Path | Frames from | Pose | Detection runs |
 | --- | --- | --- | --- |
-| Uploaded video | `VideoSampler.sample_file` over the whole file | per-frame telemetry (SRT, djmd or exiftool) | after indexing, over all frames (`run_detection_pipeline`), then auto-analysis results go to the map |
-| Live stream, telemetry (Path B) | 5 s MP4 segments, sampled in order with the cadence carried over | djmd telemetry parsed from the source | per frame on the detector worker (`_stream_detect_frame`) |
-| Live stream, no telemetry (Path A) | ffmpeg JPEGs at one per interval | fixed anchor (operator's point, `STREAM_ANCHOR_ALT_M`, nadir); positions for display only | per frame on the detector worker; it was index-only before |
+| Uploaded video (`/upload`; no longer in the UI, kept for `tools/stream_to_tae.py`) | `VideoSampler.sample_file` over the whole file | per-frame telemetry (SRT, djmd or exiftool) | after indexing, over all frames (`run_detection_pipeline`), then auto-analysis results go to the map |
+| Mission Source with telemetry (Path B): a file with a `.srt` sidecar or embedded djmd | 5 s MP4 segments, sampled in order with the cadence carried over | telemetry parsed once from the source (drongo: sidecar first, then embedded; TAE's djmd parser as fallback) | per frame on the detector worker (`_stream_detect_frame`) |
+| Mission Source without telemetry (Path A): a live URL, or a file without telemetry | ffmpeg JPEGs at one per interval | fixed anchor (operator's point, `STREAM_ANCHOR_ALT_M`, nadir); positions for display only | per frame on the detector worker; it was index-only before |
 | Chat query | frames already indexed | as indexed | over all frames, like an upload |
 
 ```mermaid

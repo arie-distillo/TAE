@@ -264,21 +264,31 @@ class MotionDetectionWorker:
             return True
 
     def stop(self) -> None:
+        """Stop the worker and save its tracks into its own mission folder.  Call it
+        before another mission is activated: the save reads the shared state.  A
+        second call does nothing (it must not write another mission's tracks)."""
+        was_running = self._running
         self._running = False
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=10)
         self._thread = None
         # Final save before clearing — captures any tracks not yet persisted
-        if self._frames_processed > 0:
+        if was_running and self._frames_processed > 0:
             self._persist_and_rebuild()
         if self._video_writer:
             self._video_writer.release()
         self._video_writer = None
         _state["motion_enabled"] = False
-        logger.info(
-            "MotionDetectionWorker stopped (%d frames processed)",
-            self._frames_processed,
-        )
+        if was_running:
+            logger.info(
+                "MotionDetectionWorker stopped (%d frames processed)",
+                self._frames_processed,
+            )
+        self._paths = None
+
+    @property
+    def active(self) -> bool:
+        return bool(self._running)
 
     @property
     def frames_processed(self) -> int:

@@ -135,6 +135,17 @@ def _main_get_search_lib():          # rename locally to be unambiguous
 
 # ── Local OD pipeline: detector-paced stream worker + per-track VLM ──────────
 _od_worker = LatestFrameWorker("od", max_backlog_s=settings.OD_MAX_BACKLOG_SEC)
+_run_epoch = [0]        # bumped by _end_run(); detector jobs of an ended run are dropped
+
+
+def _od_submit(key: str, fn) -> None:
+    """Queue a detector job that is skipped if the run has ended before it starts."""
+    epoch = _run_epoch[0]
+
+    def _job():
+        if _run_epoch[0] == epoch:
+            fn()
+    _od_worker.submit(key, _job)
 
 
 def _on_track_vlm_result(track_id: str, result: dict) -> None:
@@ -412,37 +423,76 @@ def _mission_dir(mission: Mission) -> str:
     return by_name
 
 
+def _mission_runtime_defaults() -> dict:
+    """Every _state key that belongs to one mission, at its empty value.  Activation
+    sets all of them, so nothing of the previous mission (its run, its map view, the
+    Monitor frame) is left behind."""
+    return {
+        "detections":       {},
+        "detections_ready": False,
+        "ingested":         False,
+        "frame_count":      0,
+        "tile_count":       0,
+        "map_center":       list(_DEFAULT_MAP_CENTER),
+        "map_zoom":         _DEFAULT_MAP_ZOOM,
+        "show_coverage":    True,
+        "query_color_idx":  0,
+        "ingesting":        False,
+        "ingest_msg":       None,
+        "ingest_progress":  "",
+        "mean_alt_m":       100.0,
+        "video_files":      [],
+        "frame_timestamps": {},
+        "last_query":       None,
+        "det_crops":        {},   # (frame, box) → disk path of annotated crop
+        "det_crop_urls":    {},   # (frame, box) → /tile_img URL
+        # live run
+        "stream_confirmed":       [],
+        "stream_frame_seq":       0,
+        "stream_current_frame":   None,
+        "stream_chat_queue":      [],
+        "_stream_updates_pending": False,
+        "_stream_map_centered":   False,
+        "_stream_map_ts":         0.0,
+        "_stream_intent_cache":   None,
+        "_stream_prev_raw_ts":    -1,
+        "_stream_ts_offset":      0,
+        "_stream_last_raw_interval": 3000,
+        # motion
+        "motion_tracks":      {},
+        "motion_enabled":     False,
+        "motion_frame_count": 0,
+        "motion_last_frame":  None,
+        # dense tracking (/track)
+        "tracking":       False,
+        "track_progress": 0,
+        "track_total":    0,
+        "track_query":    "",
+    }
+
+
+_DEFAULT_MAP_CENTER = (32.08, 34.78)
+_DEFAULT_MAP_ZOOM   = 14
+
+
 def _activate_mission(mission: Mission) -> None:
-    """Switch all server state to a different mission."""
+    """Switch all server state to a different mission.  The caller has ended any run
+    of the previous mission (_end_run): its workers write into the active mission."""
     paths = MissionPaths.for_mission(settings.DATA_DIR, _mission_dir(mission))
     paths.makedirs()
 
     _frame_img_cache.clear()
     _tile_img_cache.clear()
 
+    _state.update(_mission_runtime_defaults())
     _state.update({
         "mission_id":      mission.id,
         "mission_name":    mission.name,
         "mission_paths":   paths,
-        "detections":      {},
-        "ingested":        False,
-        "frame_count":     0,
-        "tile_count":      0,
-        "map_center":      [32.08, 34.78],
-        "map_zoom":        14,
-        "show_coverage":   True,
-        "query_color_idx": 0,
-        "ingesting":       False,
-        "ingest_msg":      None,
-        "ingest_progress": "",
-        "video_files":     [],
-        "frame_timestamps": {},
-        "last_query":       None,
-        "det_crops":        {},   # (frame, box) → disk path of annotated crop
-        "det_crop_urls":    {},   # (frame, box) → /tile_img URL
-        "_stream_map_centered": False,
+        "map_version":     int(time.time() * 1000),   # the page reloads its map
     })
     _track_vlm.reset()                     # clears _state["track_vlm"] in place
+    _novelty_tracker.reset()
 
     db.reconnect(str(paths.lancedb))
     db.initialize_table(vector_dim=settings.CLIP_DIM)
@@ -456,7 +506,9 @@ def _activate_mission(mission: Mission) -> None:
 
 
 def _restore_state() -> None:
-    """Restore ingested-index state from the active mission's LanceDB."""
+    """Restore the active mission from its folder: map view, index counts, videos,
+    detections and motion tracks; then rebuild its map."""
+    view = _load_map_view(_state.get("mission_paths"))
     try:
         count = db.row_count()
         if count > 0:
@@ -470,7 +522,7 @@ def _restore_state() -> None:
                 # Re-centre map on the centroid of all indexed frames
                 lats = df.groupby("parent_path")["lat"].first().tolist()
                 lons = df.groupby("parent_path")["lon"].first().tolist()
-                if lats and lons:
+                if lats and lons and view is None:
                     import statistics as _st
                     _state["map_center"] = [_st.median(lats), _st.median(lons)]
                     _state["map_zoom"]   = 16
@@ -480,7 +532,6 @@ def _restore_state() -> None:
                 f"Restored index — {count} tiles, "
                 f"{_state['frame_count']} frames."
             )
-            _build_map()
         else:
             logger.info("DB empty — waiting for upload.")
     except Exception as e:
@@ -515,17 +566,12 @@ def _restore_state() -> None:
     # ── Restore detections from disk — zero API calls on startup ───────────
     try:
         paths = _state.get("mission_paths")
-        if paths and _state.get("ingested"):
+        if paths:
             dets = _load_detections(paths.detections)
             if dets:
                 _state["detections"]      = dets
                 _state["detections_ready"] = True
                 logger.info("Restored %d detection(s) from disk", len(dets))
-                _build_map()   # re-render with restored detections + tracks
-            else:
-                logger.info(
-                    "No saved detections — run a query to populate them"
-                )
     except Exception as e:
         logger.warning("Could not restore detections from disk: %s", e)
 
@@ -539,6 +585,21 @@ def _restore_state() -> None:
                 logger.info("Restored %d motion track(s) from disk", len(mt))
     except Exception as e:
         logger.warning("Could not restore motion tracks: %s", e)
+
+    if view is not None:
+        _state["map_center"], _state["map_zoom"] = view
+    _build_map()            # this mission's map, also when it has no data yet
+
+
+def _load_map_view(paths) -> tuple[list, int] | None:
+    """Centre and zoom of the mission's last map (maps/view.json, written by _build_map)."""
+    try:
+        if paths:
+            v = json.loads((paths.maps / "view.json").read_text(encoding="utf-8"))
+            return [float(v["center"][0]), float(v["center"][1])], int(v["zoom"])
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        pass
+    return None
 
 
 def _startup() -> None:
@@ -582,7 +643,7 @@ def _status_badge() -> FT:
         txt     = f"Index ready · {_state['frame_count']} frames"
     else:
         dot_cls = "sdot"
-        txt     = "No index · Upload images to begin"
+        txt     = "No data yet · set a Source and press Start"
     return Span(
         Span(cls=dot_cls),
         txt,
@@ -737,7 +798,7 @@ def _navbar(ingested: bool = False, frame_count: int = 0, mission=None) -> FT:
         status_txt = f"Index ready · {frame_count} frames"
     else:
         dot_cls    = "sdot"
-        status_txt = "No index · Upload images to begin"
+        status_txt = "No data yet · set a Source and press Start"
 
     return Div(
         Span("TAE", cls="brand"),
@@ -778,6 +839,7 @@ def _settings_drawer_content(mission: Mission | None, is_new: bool = False) -> F
     """Inner content of the settings drawer — shared by edit and create modes."""
     name_val       = "" if is_new else (mission.name       if mission else "")
     definition_val = "" if is_new else (mission.definition if mission else "")
+    source_val     = "" if is_new else (mission.source     if mission else "")
     intents        = mission.allowed_intents if (mission and not is_new) else ["object_detection"]
     mid      = mission.id if mission else ""
     title    = "New mission" if is_new else name_val
@@ -868,64 +930,34 @@ def _settings_drawer_content(mission: Mission | None, is_new: bool = False) -> F
         ),
         Div(cls="drawer-sep"),
         Div(
-            Span("Feed", cls="drawer-label"),
-            Label(
-                Div(
-                    I(cls="fas fa-cloud-upload-alt",
-                      style="font-size:20px;color:var(--blue);margin-bottom:5px;display:block"),
-                    Div("Drop files here or click to browse",
-                        style="font-size:11px;color:var(--muted);line-height:1.5"),
-                    Div(".mp4 + .srt  ·  .jpg / .jpeg",
-                        style="font-size:9px;color:var(--border);margin-top:2px"),
-                    style="text-align:center;padding:14px",
-                ),
-                Input(
-                    type="file", name="files", multiple=True,
-                    accept=".jpg,.jpeg,.png,.mp4,.mov,.avi,.mkv,.srt,.SRT",
-                    hx_post="/upload",
-                    hx_target="#tae-msgs",
-                    hx_swap="beforeend",
-                    hx_encoding="multipart/form-data",
-                    hx_indicator="#upload-ind",
-                    style="display:none",
-                    **{"hx-on::after-request": "scrollChat(); refreshMap(); closeDrawer();"},
-                ),
-                style=(
-                    "display:block;cursor:pointer;border:1.5px dashed var(--border);"
-                    "border-radius:8px;transition:border-color .15s;margin-bottom:12px;"
-                ),
-            ),
+            Span("Source", cls="drawer-label"),
             Div(
-                Div(style="flex:1;height:1px;background:var(--border)"),
-                Span("or live stream",
-                     style="font-size:9px;color:var(--muted);padding:0 10px;white-space:nowrap"),
-                Div(style="flex:1;height:1px;background:var(--border)"),
-                style="display:flex;align-items:center;margin-bottom:10px",
-            ),
-            Div(
-                Span("RTSP / RTMP URL",
-                     style="font-size:9px;color:var(--muted);letter-spacing:.1em;"
-                           "text-transform:uppercase"),
                 Input(
-                    id="stream-url", type="text",
-                    placeholder="rtsp://192.168.1.1:554/live",
-                    oninput="localStorage.setItem('tae_stream_url', stripQuotes(this.value))",
-                    onchange="this.value = stripQuotes(this.value)",
-                    style=(
-                        "width:100%;background:var(--bg3);border:1px solid var(--border);"
-                        "border-radius:5px;padding:6px 9px;color:var(--text);"
-                        "font-family:var(--font-mono);font-size:11px;outline:none;margin-top:4px"
-                    ),
+                    id="drawer-source", name="source", cls="drawer-input",
+                    value=source_val,
+                    placeholder="Video file on the TAE server, or rtsp:// / rtmp:// URL",
+                    onchange="sourceInfo()",
+                    style="flex:1;min-width:0;font-family:var(--font-mono);font-size:11px",
                 ),
-                style="margin-bottom:4px",
+                Button("Upload…", type="button", cls="src-upload-btn",
+                       title="Upload a video (and its .srt) to the TAE server",
+                       onclick="document.getElementById('source-file').click()"),
+                style="display:flex;gap:6px;align-items:stretch",
             ),
+            Input(type="file", id="source-file", multiple=True,
+                  accept=".mp4,.mov,.avi,.mkv,.srt,.SRT",
+                  style="display:none", onchange="uploadSource(this)"),
+            Div(id="source-info", cls="drawer-hint"),
+            Span("Start runs this source. A file with a .srt next to it (same name) or "
+                 "embedded DJI telemetry is placed on the map frame by frame.",
+                 cls="drawer-hint"),
             cls="drawer-section",
         ),
         Div(
             Button(
                 save_label, cls="drawer-save-btn",
                 **{save_method: save_route,
-                   "hx_include": "#drawer-name,#drawer-definition,[name='intents']",
+                   "hx_include": "#drawer-name,#drawer-definition,#drawer-source,[name='intents']",
                    **_MISSION_ACTION},
             ),
             style="padding:4px 16px 12px",
@@ -1040,7 +1072,7 @@ def _chat_panel(collapsed: bool = False) -> FT:
         )
  
     msgs_area = Div(
-        _msg("TAE ready. Upload imagery to build the theater index, "
+        _msg("TAE ready. Set the mission Source in Mission settings (⚙) and press Start; "
              "then query in natural language.", "sys"),
         id="tae-msgs",
         cls="chat-msgs",
@@ -1092,7 +1124,7 @@ def _video_panel() -> FT:
         # #video-panel is the HTMX target used by /video_panel route AND the
         # upload-route Script() that auto-activates the panel after video upload.
         Div(
-            Div("No video uploaded yet — click Feed to upload.",
+            Div("Loading…",
                 cls="video-empty"),
             id="video-panel",
             cls="video-panel-inner",
@@ -1305,23 +1337,6 @@ def index():
 
 
 
-@rt("/feed_drawer")
-def feed_drawer():
-    """Deprecated — feed config moved to mission settings drawer."""
-    mid = _state.get("mission_id", "new")
-    from starlette.responses import RedirectResponse
-    return RedirectResponse(f"/missions/{mid}/drawer")
-
-
-@rt("/feed_panel")
-def feed_panel():
-    """Deprecated — feed config moved to mission settings drawer."""
-    return Div(
-        Span("Feed config is now in Mission settings (⚙ cog).",
-             style="font-size:11px;color:var(--muted);padding:14px;display:block"),
-    )
-
-
 @rt("/stream/panel")
 def stream_panel():
     """HTMX: returns the stream panel — either setup form or live player."""
@@ -1388,7 +1403,7 @@ def stream_panel():
                   style="font-size:28px;color:var(--muted);display:block;margin-bottom:10px"),
                 Div("Stream stopped",
                     style="font-size:12px;color:var(--muted);margin-bottom:6px"),
-                Div("Configure URL in Mission settings (⚙), then press ▶ Start.",
+                Div("Set the Source in Mission settings (⚙), then press Start.",
                     style="font-size:10px;color:var(--border);line-height:1.5"),
                 style="text-align:center;padding:32px 20px",
             ),
@@ -1410,11 +1425,8 @@ def _start_fresh_stream_map(paths) -> None:
 
 
 def _strip_quotes(text: str) -> str:
-    """Trim spaces and one pair of surrounding quotes, as Windows "Copy as path" adds."""
-    text = text.strip()
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in "\"'":
-        text = text[1:-1].strip()
-    return text
+    from core.sources import strip_quotes
+    return strip_quotes(text)
 
 
 @rt("/healthz")
@@ -1425,16 +1437,98 @@ def healthz():
     return PlainTextResponse("ok")
 
 
-def _stream_source_error(url: str) -> str | None:
-    """None when ffmpeg can open the source here: a URL with a scheme (rtsp://,
-    rtmp://, srt://, http(s)://, udp://, file:...) or an existing file on this
-    machine.  A path from another computer (e.g. C:\\... typed into a deployed TAE)
-    would otherwise end the stream at once with 0 frames."""
-    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]+:(//|[^\\])", url) or Path(url).is_file():
-        return None
-    return (f"'{url}' is not a stream URL and not a file on the TAE server. "
-            "TAE reads files only from its own disk: upload the video instead, "
-            "or give an rtsp:// / rtmp:// / srt:// / http:// address.")
+from core.sources import (VIDEO_EXTS as _VIDEO_EXTS, is_url as _is_url,
+                          source_problem as _source_problem, sidecar_of as _sidecar_of,
+                          is_local_video as _is_local_video,
+                          upload_name_problem as _upload_name_problem)
+
+
+@rt("/source_info")
+def source_info(source: str = ""):
+    """One line saying what a mission Source points at, for the settings drawer."""
+    source = _strip_quotes(source)
+    if not source:
+        return {"ok": False, "text": "No source yet: enter a file path or URL, or Upload… a video."}
+    problem = _source_problem(source)
+    if problem:
+        return {"ok": False, "text": problem}
+    if _is_url(source):
+        return {"ok": True, "text": "Live stream URL · positions use a fixed anchor "
+                                    "(no telemetry in the stream)"}
+    f = Path(source)
+    parts = [f"File · {f.stat().st_size / 1e6:.0f} MB"]
+    try:
+        import subprocess as _sp
+        res = _sp.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                       "-show_entries", "stream=width,height:format=duration",
+                       "-of", "json", str(f)], capture_output=True, text=True, timeout=10)
+        info = json.loads(res.stdout or "{}")
+        dur  = float(info.get("format", {}).get("duration") or 0)
+        st   = (info.get("streams") or [{}])[0]
+        parts.append(f"{int(dur) // 60}:{int(dur) % 60:02d}")
+        if st.get("width"):
+            parts.append(f"{st['width']}×{st['height']}")
+    except Exception:
+        pass
+    side = _sidecar_of(f)
+    if side:
+        parts.append(f"telemetry: {side.name}")
+    elif stream_mgr._detect_djmd(str(f)) is not None:
+        parts.append("telemetry: embedded (DJI)")
+    else:
+        parts.append("no telemetry: positions use a fixed anchor")
+    return {"ok": True, "text": " · ".join(parts)}
+
+
+@rt("/sources/upload", methods=["POST"])
+async def sources_upload(request: Request):
+    """Save uploaded video(s) and .srt sidecars in the input folder, unchanged.
+    Returns {source: path of the (first) video} for the Source field."""
+    from starlette.responses import JSONResponse
+    form  = await request.form()
+    files = [f for f in form.getlist("files") if getattr(f, "filename", "")]
+    if not files:
+        return JSONResponse({"error": "No file received."}, status_code=400)
+    from core.sources import input_dir
+    dest_dir, saved, video = input_dir(settings.DATA_DIR), [], None
+    limit = _MAX_UPLOAD_MB * 1024 * 1024
+    for f in files:
+        name = Path(f.filename).name                 # no directories from the client
+        ext  = Path(name).suffix.lower()
+        bad  = _upload_name_problem(name)
+        if bad:
+            return JSONResponse({"error": bad}, status_code=400)
+        dest = dest_dir / name
+        tmp  = dest.with_name(dest.name + ".part")
+        size = 0
+        with open(tmp, "wb") as out:
+            while chunk := await f.read(1 << 20):
+                size += len(chunk)
+                if size > limit:
+                    out.close()
+                    tmp.unlink(missing_ok=True)
+                    return JSONResponse({"error": f"{name} is larger than {_MAX_UPLOAD_MB} MB."},
+                                        status_code=413)
+                out.write(chunk)
+        os.replace(tmp, dest)
+        saved.append(name)
+        if ext in _VIDEO_EXTS and video is None:
+            video = dest
+    logger.info("Source upload: %s -> %s", saved, dest_dir)
+    return JSONResponse({"source": str(video) if video else "", "saved": saved})
+
+
+@rt("/serve_source")
+def serve_source():
+    """The active mission's Source video (a file on this server), for playback."""
+    from starlette.responses import Response
+    m = _get_active_mission()
+    src = (m.source if m else "") or ""
+    if not src or _source_problem(src) or _is_url(src):
+        return Response("No source video", status_code=404)
+    mime = {".mov": "video/quicktime", ".avi": "video/x-msvideo",
+            ".mkv": "video/x-matroska"}.get(Path(src).suffix.lower(), "video/mp4")
+    return FileResponse(src, media_type=mime, headers={"Accept-Ranges": "bytes"})
 
 
 @rt("/stream/start", methods=["POST"])
@@ -1442,15 +1536,20 @@ async def stream_start(request: Request):
     """Start the live stream. Body: {url, lat, lon}"""
     from starlette.responses import JSONResponse
     try:
-        body = await request.json()
-        url  = _strip_quotes(body.get("url") or "")
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        m_src = _get_active_mission()
+        url  = _strip_quotes(body.get("url") or (m_src.source if m_src else "") or "")
         lat  = float(body.get("lat") or _state["map_center"][0])
         lon  = float(body.get("lon") or _state["map_center"][1])
         if not url:
-            return JSONResponse({"ok": False, "error": "URL required"})
-        bad = _stream_source_error(url)
-        if bad:
-            return JSONResponse({"ok": False, "error": bad})
+            return JSONResponse({"ok": False, "no_source": True,
+                                 "error": "This mission has no Source: set one in Mission settings."})
+        problem = _source_problem(url)
+        if problem:
+            return JSONResponse({"ok": False, "error": problem})
         wait_msg = (_models_not_ready() or _mission_config_error() or _mission_not_ready()
                     or _analysis_not_finished())
         if wait_msg:
@@ -1546,7 +1645,9 @@ def stream_stop():
 def stream_status():
     """Poll endpoint for stream state."""
     from starlette.responses import JSONResponse
-    return JSONResponse(stream_mgr.status())
+    st = dict(stream_mgr.status())
+    st["motion"] = _motion_worker.active
+    return JSONResponse(st)
 
 
 @rt("/hls/{filename}")
@@ -1796,8 +1897,17 @@ def video_panel_content():
     """HTMX: returns the video panel inner HTML for the active mission."""
     video_files = _state.get("video_files", [])
     paths       = _state.get("mission_paths")
+    m           = _get_active_mission()
+    src         = (m.source if m else "") or ""
+    src_is_file = _is_local_video(src)
 
-    if not video_files or paths is None:
+    if paths is None or not (video_files or src_is_file):
+        if src and not src_is_file and _is_url(src):
+            hint = "Source is a live URL: press Start to see it here."
+        elif src:
+            hint = _source_problem(src) or ""
+        else:
+            hint = "No Source for this mission yet: set one in Mission settings (⚙)."
         return (
             Div(
                 Span("Video Playback",
@@ -1806,13 +1916,17 @@ def video_panel_content():
                 Span("x", cls="video-panel-close", onclick="closeVideoPanel()"),
                 cls="video-panel-header",
             ),
-            Div("No video uploaded for this mission. "
-                "Upload a .MP4 alongside the .SRT file.",
-                cls="video-empty"),
+            Div(hint, cls="video-empty"),
         )
 
-    vfile   = video_files[0]
-    vpath   = paths.uploads / vfile
+    if src_is_file:                       # the mission's Source (what Start runs)
+        vpath   = Path(src)
+        vfile   = vpath.name
+        vurl    = f"/serve_source?v={int(vpath.stat().st_mtime)}"
+    else:                                 # a video uploaded the older way
+        vfile   = video_files[0]
+        vpath   = paths.uploads / vfile
+        vurl    = f"/serve_video?filename={vfile}"
     dur_msg = ""
     try:
         import cv2 as _cv
@@ -1838,7 +1952,7 @@ def video_panel_content():
         Div(
             NotStr(
                 f'<video id="tae-video" controls preload="metadata"'
-                f' src="/serve_video?filename={vfile}"'
+                f' src="{vurl}"'
                 f' onloadedmetadata="onVideoMeta()"'
                 f' ontimeupdate="onVideoTime()"'
                 f' style="width:100%;display:block;max-height:280px;'
@@ -2087,19 +2201,49 @@ def mission_new_drawer():
     return _settings_drawer_content(None, is_new=True)
 
 
-def _stop_stream_if_running() -> None:
-    """Stop the live stream and its workers (same steps as /stream/stop)."""
-    if not stream_mgr.running:
-        return
-    logger.info("Stopping the stream before switching or deleting the mission")
-    stream_stop()
+def _run_active() -> bool:
+    """Anything still working for the active mission: the source, the detector, VLM
+    track checks or motion detection on segments not processed yet (these keep
+    going after the source ends)."""
+    return (stream_mgr.running or not _od_worker.idle()
+            or (_track_vlm.enabled and _track_vlm.pending() > 0)
+            or _motion_worker.backlog() > 0)
+
+
+def _end_run(reason: str) -> None:
+    """End everything working for the active mission before it stops being active
+    (switch, archive, delete).  Every worker writes into the *active* mission's state
+    and folder, so a worker left running would write into the next mission.
+
+    The source, the motion worker (which saves its tracks into its own folder) and
+    the tile worker stop; queued detector frames and VLM checks are dropped; the
+    frame being detected is allowed to finish (it belongs to this mission)."""
+    if not (_run_active() or _motion_worker.active):   # an idle motion worker still
+        return                                          # holds this mission's folder
+    logger.info("Ending the run of mission '%s' (%s)", _state.get("mission_name"), reason)
+    _run_epoch[0] += 1                  # detector jobs queued before now are dropped
+    _od_worker.clear()
+    _bg_worker.stop()
+    if stream_mgr.running:
+        stream_mgr.stop()
+    _motion_worker.stop()
+    if not _od_worker.wait_idle(timeout_s=60):
+        logger.warning("Detector still busy after 60 s; its frame may be lost")
+    _track_vlm.reset()                  # queued checks dropped, a running one discarded
+    paths = _state.get("mission_paths")
+    if paths:
+        try:
+            from core import confidence_stats as _cstats
+            _cstats.finalize_run(paths.detections)
+            _save_detections(paths.detections)
+        except Exception as exc:
+            logger.warning("Saving the ended run failed: %s", exc)
 
 
 def _switch_mission(m: Mission) -> None:
-    """Make `m` the active mission. A running stream writes into the active mission's
-    folders, so it is stopped first rather than left writing into the new mission."""
+    """Make `m` the active mission, ending the previous mission's run first."""
     if m.id != _state.get("mission_id"):
-        _stop_stream_if_running()
+        _end_run(f"switching to '{m.name}'")
     _activate_mission(m)
 
 
@@ -2113,9 +2257,14 @@ def mission_activate(mission_id: str):
 
 @rt("/missions", methods=["POST"])
 async def mission_create(request: Request):
+    from starlette.responses import Response
     form    = await request.form()
     name    = (form.get("name") or "Unnamed").strip()
     intents = form.getlist("intents")
+    source  = _strip_quotes(form.get("source") or "")
+    problem = _source_problem(source)
+    if problem:
+        return Response(problem, status_code=400)
     mid   = uuid.uuid4().hex
     paths = MissionPaths.for_mission(settings.DATA_DIR, _mission_folder(name, mid))
     definition = (form.get("definition") or "").strip()
@@ -2127,8 +2276,9 @@ async def mission_create(request: Request):
         allowed_intents  = intents or ["object_detection"],
         mission_id       = mid,
     )
-    if definition:
-        mission_mgr.update(m.id, definition=definition)
+    if definition or source:
+        mission_mgr.update(m.id, definition=definition or None, source=source or None)
+        m = mission_mgr.get(m.id) or m
     # blocking work (LanceDB, map) runs off the event loop, so other requests keep flowing
     await run_in_threadpool(_switch_mission, m)
     return ""   # caller reloads the page (missionActionDone)
@@ -2136,11 +2286,31 @@ async def mission_create(request: Request):
 
 @rt("/missions/{mission_id}", methods=["PATCH"])
 async def mission_update(mission_id: str, request: Request):
+    from starlette.responses import Response
     form    = await request.form()
     name    = (form.get("name") or "").strip() or None
     intents = form.getlist("intents") or None
-    definition = (form.get("definition") or "").strip() or None
-    mission_mgr.update(mission_id, name=name, allowed_intents=intents, definition=definition)
+    # a field sent empty clears it; a field not sent is left as it is
+    definition = (form.get("definition") or "").strip() if "definition" in form else None
+    source     = _strip_quotes(form.get("source") or "") if "source" in form else None
+    cur = mission_mgr.get(mission_id)
+    if cur is None:
+        return Response("Mission not found.", status_code=404)
+    problem = _source_problem(source or "")
+    if problem:
+        return Response(problem, status_code=400)
+    # what the run uses cannot change under it: refuse, rather than half-apply
+    if mission_id == _state.get("mission_id") and _run_active():
+        changed = [lbl for lbl, new, old in (
+            ("intents",    intents,    cur.allowed_intents),
+            ("definition", definition, cur.definition),
+            ("source",     source,     cur.source)) if new is not None and new != old]
+        if changed:
+            return Response("Stop the run first: " + ", ".join(changed) +
+                            " cannot change while the mission is running or finishing "
+                            "its analysis. The name can.", status_code=409)
+    mission_mgr.update(mission_id, name=name, allowed_intents=intents,
+                       definition=definition, source=source)
     # Keep live state in sync if this is the active mission
     if mission_id == _state.get("mission_id") and (definition is not None or intents):
         m = mission_mgr.get(mission_id)
@@ -2195,7 +2365,7 @@ def _delete_mission(m: Mission) -> None:
             _switch_mission(others[0])
         else:
             # edge-case: no missions left → create Default
-            _stop_stream_if_running()
+            _end_run("deleting the last mission")
             _mid   = uuid.uuid4().hex
             _paths = MissionPaths.for_mission(settings.DATA_DIR, _mission_folder("Default", _mid))
             new_m = mission_mgr.create(
@@ -2966,7 +3136,7 @@ def _stream_on_frames(paths, lat, lon):
         newest = p
     if newest is not None:
         _t_sub = time.time()
-        _od_worker.submit(newest.name, lambda _p=newest, _la=lat, _lo=lon:
+        _od_submit(newest.name, lambda _p=newest, _la=lat, _lo=lon:
                           _stream_detect_frame(_p, _la, _lo, t_submit=_t_sub))
     logger.info('Stream (anchor): %d frame(s) indexed', len(paths))
 
@@ -3063,7 +3233,7 @@ def _stream_on_frame_telem(jpeg_path, srt_frame):
                  lat=srt_frame.lat, lon=srt_frame.lon, alt=meta_entry.get("z"))
 
     _t_sub = time.time()
-    _od_worker.submit(jpeg_path.name, lambda _p=jpeg_path, _la=srt_frame.lat, _lo=srt_frame.lon:
+    _od_submit(jpeg_path.name, lambda _p=jpeg_path, _la=srt_frame.lat, _lo=srt_frame.lon:
                       _stream_detect_frame(_p, _la, _lo, t_submit=_t_sub))
 
 

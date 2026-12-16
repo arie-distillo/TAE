@@ -609,6 +609,19 @@ html, body {
 .drawer-input:focus, .drawer-textarea:focus { border-color: var(--blue); }
 .drawer-textarea { resize: vertical; min-height: 80px; }
 .drawer-hint { font-size: 10px; color: var(--muted); line-height: 1.6; }
+#source-info { overflow-wrap: anywhere; min-height: 16px; }
+.src-upload-btn {
+  background: var(--bg3);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0 12px;
+  cursor: pointer;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+}
+.src-upload-btn:hover { border-color: var(--blue); }
 
 .drawer-save-btn {
   background: var(--blue);
@@ -972,10 +985,12 @@ document.addEventListener('DOMContentLoaded', function() {
   window.taeInitPanel = initPanel;
 })();
 
-  // Sync navbar stream button on page load
+  // Page loaded while a source is running (reload, mission saved): show it live again
   fetch('/stream/status')
     .then(function(r){ return r.json(); })
-    .then(function(d){ _setNavStreamBtn(d.running || false); })
+    .then(function(d){
+      if (d.running) _attachStreamView(d.motion); else _setNavStreamBtn(false);
+    })
     .catch(function(){ window._streamRunning = false; });
 
   _pollReadiness();
@@ -1126,7 +1141,7 @@ function openImages(detId) {
  
 /* Timestamp used by map-refresh query param to bust cache */
 
-// ══ Feed / Video panel helpers ═══════════════════════════════════════════════
+// ══ Video panel helpers ═════════════════════════════════════════════════════════════════════════════════════════════════════
 
 function closeVideoPanel() {
   var p = document.getElementById('tae-video-panel');
@@ -1171,20 +1186,12 @@ function _pollReadiness() {
 }
 
 // ── Navbar Start/Stop click ───────────────────────────────────────────────────
-// Reads stream URL from localStorage (set when user typed in drawer).
+// Starts a run on the mission Source; opens Mission settings when it has none.
 // Falls back to opening Mission settings if no URL is stored.
 function navStreamToggle() {
   if (window._streamRunning) { stopStream(); return; }
   if (window._taeReady === false) { _pollReadiness(); return; }
   startStream(null);
-}
-
-// Pre-populate the stream URL input in the drawer from localStorage.
-// Called via setTimeout after openDrawer's HTMX swap completes.
-function _populateDrawerStreamConfig() {
-  var url = localStorage.getItem('tae_stream_url') || '';
-  var el  = document.getElementById('stream-url');
-  if (url && el) el.value = url;
 }
 
 // Trim spaces and one pair of surrounding quotes (Windows "Copy as path" adds them)
@@ -1195,28 +1202,32 @@ function stripQuotes(s) {
   return s;
 }
 
+// Start a run on the active mission's Source (set in Mission settings).
 function startStream(event) {
-  // Read URL from drawer input if open, else from localStorage
-  var urlEl = document.getElementById('stream-url');
-  var url = (urlEl && stripQuotes(urlEl.value)) ? stripQuotes(urlEl.value)
-          : stripQuotes(localStorage.getItem('tae_stream_url'));
-
-  if (!url) {
-    // No URL anywhere — open Mission settings to configure
-    var cogBtn = document.querySelector('.mission-cog');
-    if (cogBtn) cogBtn.click();
-    return;
-  }
-
   fetch('/stream/start', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({url: url})
+    body: '{}'
   }).then(function(r){return r.json();}).then(function(d){
     if (d.ok) {
+      _attachStreamView(d.motion);
+    } else if (d.no_source) {
+      var cogBtn = document.querySelector('.mission-cog');   // set the Source first
+      if (cogBtn) cogBtn.click();
+    } else if (/loading|Reading the mission/.test(d.error || '')) {
+      _pollReadiness();          // not ready after all: show why on the button, no alert
+    } else {
+      alert('Stream error: ' + d.error);
+    }
+  });
+}
+
+// Live view of a running source: Video (and Monitor) panels plus the 2 s poll.
+// Used when a run starts and when the page is loaded while one is running.
+function _attachStreamView(motion) {
       _setNavStreamBtn(true);
       showPanel('tae-video-panel');
-      if (d.motion) showPanel('tae-monitor-panel');   // motion markup lives in Monitor
+      if (motion) showPanel('tae-monitor-panel');   // motion markup lives in Monitor
       htmx.ajax('GET', '/stream/panel', {target: '#video-panel', swap: 'innerHTML'});
       if (window._streamPollId) clearInterval(window._streamPollId);
       window._streamPollId = setInterval(function() {
@@ -1272,22 +1283,20 @@ function startStream(event) {
                 if (typeof scrollChat === 'function') scrollChat();
               }
             }
-            if (data.frame_count > 0) {
-              document.querySelectorAll('.sdot').forEach(function(dot) {
-                dot.classList.add('active');
-                var sib = dot.nextSibling;
-                if (sib) sib.textContent = 'Index ready \u00b7 ' + data.frame_count + ' frames';
-              });
-            }
+            if (data.frame_count > 0) _setStatusBadge(data.frame_count);
           })
           .catch(function(){});
       }, 2000);
-    } else if (/loading|Reading the mission/.test(d.error || '')) {
-      _pollReadiness();          // not ready after all: show why on the button, no alert
-    } else {
-      alert('Stream error: ' + d.error);
-    }
-  });
+}
+
+// Navbar status badge (top right).  Only this badge: the mission dropdown has
+// status dots of its own.
+function _setStatusBadge(frames) {
+  var badge = document.getElementById('tae-status');
+  if (!badge) return;
+  var dot = badge.querySelector('.sdot');
+  if (dot) dot.classList.add('active');
+  badge.lastChild.textContent = 'Index ready \u00b7 ' + frames + ' frames';
 }
 
 // The source has ended (analysis may still be finishing): the header and the
@@ -1553,9 +1562,52 @@ function openDrawer(missionId) {
   overlay.classList.add('open');
   panel.classList.add('open');
   htmx.ajax('GET', '/missions/' + missionId + '/drawer',
-    {target: '#drawer-content', swap: 'innerHTML'});
-  // Restore last-used stream URL from localStorage (skip for new missions)
-  if (missionId !== 'new') setTimeout(_populateDrawerStreamConfig, 100);
+    {target: '#drawer-content', swap: 'innerHTML'}).then(sourceInfo);
+}
+
+// ── Mission Source (drawer) ───────────────────────────────────────────────────
+// What the Source field points at, checked on the server: refreshed on open and
+// whenever the field changes.
+function sourceInfo() {
+  var el = document.getElementById('drawer-source');
+  var out = document.getElementById('source-info');
+  if (!el || !out) return;
+  el.value = stripQuotes(el.value);
+  fetch('/source_info?source=' + encodeURIComponent(el.value))
+    .then(function(r){ return r.json(); })
+    .then(function(d){
+      out.textContent = d.text || '';
+      out.style.color = d.ok ? 'var(--muted)' : '#f87171';
+    }).catch(function(){});
+}
+
+// Upload a video (and its .srt) to the server's input folder; the Source field
+// then points at the uploaded video.  The mission keeps it after Save / Create.
+function uploadSource(input) {
+  if (!input.files || !input.files.length) return;
+  var out = document.getElementById('source-info');
+  var fd  = new FormData();
+  for (var i = 0; i < input.files.length; i++) fd.append('files', input.files[i]);
+  var xhr = new XMLHttpRequest();
+  xhr.open('POST', '/sources/upload');
+  xhr.upload.onprogress = function(e) {
+    if (out && e.lengthComputable)
+      out.textContent = 'Uploading\u2026 ' + Math.round(100 * e.loaded / e.total) + '%';
+  };
+  xhr.onload = function() {
+    var d = {};
+    try { d = JSON.parse(xhr.responseText); } catch (e) {}
+    if (xhr.status === 200 && d.source !== undefined) {
+      if (d.source) document.getElementById('drawer-source').value = d.source;
+      sourceInfo();
+    } else if (out) {
+      out.textContent = d.error || ('Upload failed (HTTP ' + xhr.status + ')');
+      out.style.color = '#f87171';
+    }
+    input.value = '';
+  };
+  xhr.onerror = function() { if (out) { out.textContent = 'Upload failed'; out.style.color = '#f87171'; } };
+  xhr.send(fd);
 }
 
 function closeDrawer() {

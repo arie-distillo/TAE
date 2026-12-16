@@ -355,6 +355,12 @@ def _build_map() -> None:
             logger.warning("Map not replaced (file busy): %s", map_file)
             tmp_file.unlink(missing_ok=True)
     _state["map_version"] = int(time.time() * 1000)
+    try:                     # the mission's view, restored when it is activated again
+        (paths.maps / "view.json").write_text(
+            json.dumps({"center": [float(lat), float(lon)], "zoom": int(_state["map_zoom"])}),
+            encoding="utf-8")
+    except OSError as exc:
+        logger.debug("Map view not saved: %s", exc)
     logger.debug("Map saved to %s (version %s)", map_file, _state["map_version"])
 
 # ─────────────────────────────────────────────────────────────────────────────
